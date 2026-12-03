@@ -4,8 +4,10 @@ import { Movie } from '../movie/entities/movie.entity';
 import { buildTypeOrmOptions, ENTITIES, MIGRATIONS } from './typeorm-options';
 import { Baseline1796283363136 } from './migrations/1796283363136-Baseline';
 import { AuditoriumSeat1796287418155 } from './migrations/1796287418155-AuditoriumSeat';
+import { Showtime1796290186517 } from './migrations/1796290186517-Showtime';
 import { Auditorium } from '../auditorium/entities/auditorium.entity';
 import { Seat } from '../auditorium/entities/seat.entity';
+import { Showtime } from '../showtime/entities/showtime.entity';
 
 describe('buildTypeOrmOptions', () => {
   const build = (env: Record<string, string>) =>
@@ -47,7 +49,7 @@ describe('buildTypeOrmOptions', () => {
 
   it('should register every entity', () => {
     expect(ENTITIES).toEqual(
-      expect.arrayContaining([User, Movie, Auditorium, Seat]),
+      expect.arrayContaining([User, Movie, Auditorium, Seat, Showtime]),
     );
     expect(build(ENV).entities).toBe(ENTITIES);
   });
@@ -57,6 +59,7 @@ describe('buildTypeOrmOptions', () => {
     expect(MIGRATIONS).toEqual([
       Baseline1796283363136,
       AuditoriumSeat1796287418155,
+      Showtime1796290186517,
     ]);
     expect(build(ENV).migrations).toBe(MIGRATIONS);
   });

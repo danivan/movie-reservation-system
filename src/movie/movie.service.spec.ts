@@ -6,8 +6,9 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
-import { QueryFailedError } from 'typeorm';
+import { FindOperator, QueryFailedError } from 'typeorm';
 import { Genre } from 'src/types';
+import { Showtime } from 'src/showtime/entities/showtime.entity';
 import { spyOnAllLogging } from '../../test/utils/spy-on-logging';
 import { MovieService } from './movie.service';
 import { Movie } from './entities/movie.entity';
@@ -26,17 +27,19 @@ describe('MovieService', () => {
     delete: jest.fn(),
     manager: { transaction: jest.fn() },
   };
-  // create() works inside a transaction, through the transaction's own
-  // repository. A separate mock, so a create/save on the injected repository
-  // (outside the transaction and its lock) fails the tests.
+  // create() and remove() work inside a transaction, through the
+  // transaction's own manager/repository. Separate mocks, so a write on the
+  // injected repository (outside the transaction) fails the tests.
   const mockTxRepository = {
     create: jest.fn(),
     save: jest.fn(),
     existsBy: jest.fn(),
+    delete: jest.fn(),
   };
   const mockTxManager = {
     getRepository: jest.fn(),
     query: jest.fn(),
+    delete: jest.fn(),
   };
 
   // Added by the repo.create stub, so save() must receive the created entity
@@ -225,6 +228,8 @@ describe('MovieService', () => {
       entity === Movie ? mockTxRepository : undefined,
     );
     mockTxManager.query.mockResolvedValue([]);
+    mockTxManager.delete.mockResolvedValue({ affected: 1 });
+    mockTxRepository.delete.mockResolvedValue({ affected: 1 });
     mockTxRepository.existsBy.mockResolvedValue(false);
     mockTxRepository.create.mockImplementation((data) => ({
       ...data,
@@ -252,6 +257,7 @@ describe('MovieService', () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
   });
 
@@ -656,13 +662,87 @@ describe('MovieService', () => {
   });
 
   describe('remove', () => {
+    const PAST_SHOWTIMES_MESSAGE =
+      'Movie has showtimes that have started and cannot be deleted';
+
+    // Showtime deletes go through manager.delete(Showtime, criteria).
+    const showtimeDeletes = () =>
+      mockTxManager.delete.mock.calls
+        .map((call, i) => ({
+          entity: call[0] as unknown,
+          criteria: call[1] as Record<string, unknown>,
+          order: mockTxManager.delete.mock.invocationCallOrder[i],
+        }))
+        .filter(({ entity }) => entity === Showtime);
+
+    // The movie delete inside the transaction, through the manager or the
+    // transaction's Movie repository, by id or { id }.
+    const movieDeletes = () => [
+      ...mockTxManager.delete.mock.calls
+        .map((call, i) => ({
+          entity: call[0] as unknown,
+          criteria: call[1] as unknown,
+          order: mockTxManager.delete.mock.invocationCallOrder[i],
+        }))
+        .filter(({ entity }) => entity === Movie),
+      ...mockTxRepository.delete.mock.calls.map((call, i) => ({
+        entity: Movie as unknown,
+        criteria: call[0] as unknown,
+        order: mockTxRepository.delete.mock.invocationCallOrder[i],
+      })),
+    ];
+    const idOfCriteria = (c: unknown) =>
+      typeof c === 'number' ? c : (c as { id?: unknown } | undefined)?.id;
+
+    // Makes the in-transaction movie delete reject; showtime deletes pass.
+    const failMovieDelete = (err: unknown) => {
+      mockTxManager.delete.mockImplementation(async (entity: unknown) => {
+        if (entity === Showtime) {
+          return { affected: 0 };
+        }
+        throw err;
+      });
+      mockTxRepository.delete.mockRejectedValue(err);
+    };
+
     it('should delete an existing movie and resolve undefined', async () => {
       mockMovieRepository.findOneBy.mockResolvedValue(makeMovie({ id: 2 }));
 
       await expect(service.remove(2)).resolves.toBeUndefined();
 
       expect(mockMovieRepository.findOneBy).toHaveBeenCalledWith({ id: 2 });
-      expect(mockMovieRepository.delete).toHaveBeenCalledWith(2);
+      expect(
+        movieDeletes().map(({ criteria }) => idOfCriteria(criteria)),
+      ).toEqual([2]);
+    });
+
+    it("should delete only the movie's future showtimes", async () => {
+      const now = new Date('2027-01-01T12:00:00.000Z');
+      jest.useFakeTimers({
+        now,
+        doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'],
+      });
+
+      await service.remove(2);
+
+      const [showtimeDelete, ...rest] = showtimeDeletes();
+      expect(rest).toEqual([]);
+      expect(showtimeDelete.criteria.movieId).toBe(2);
+      // startsAt > now exactly: not LessThan, nor a fixed past instant.
+      const startsAt = showtimeDelete.criteria.startsAt as FindOperator<Date>;
+      expect(startsAt).toBeInstanceOf(FindOperator);
+      expect(startsAt.type).toBe('moreThan');
+      expect(startsAt.value).toEqual(now);
+    });
+
+    it('should delete the future showtimes before the movie, in one transaction', async () => {
+      await service.remove(2);
+
+      expect(mockMovieRepository.manager.transaction).toHaveBeenCalledTimes(1);
+      const [showtimeDelete] = showtimeDeletes();
+      const [movieDelete] = movieDeletes();
+      expect(showtimeDelete.order).toBeLessThan(movieDelete.order);
+      expect(mockMovieRepository.delete).not.toHaveBeenCalled();
     });
 
     it("should throw NotFoundException 'Movie with ID 99 not found' for an unknown id without deleting", async () => {
@@ -674,7 +754,21 @@ describe('MovieService', () => {
       await expect(result).rejects.toMatchObject({
         message: 'Movie with ID 99 not found',
       });
+      expect(mockTxManager.delete).not.toHaveBeenCalled();
+      expect(mockTxRepository.delete).not.toHaveBeenCalled();
       expect(mockMovieRepository.delete).not.toHaveBeenCalled();
+    });
+
+    it(`should map a remaining past showtime (23503) to 409 '${PAST_SHOWTIMES_MESSAGE}' without logging`, async () => {
+      failMovieDelete(queryFailed('23503', 'violates foreign key constraint'));
+
+      const result = service.remove(2);
+
+      await expect(result).rejects.toBeInstanceOf(ConflictException);
+      await expect(result).rejects.toMatchObject({
+        message: PAST_SHOWTIMES_MESSAGE,
+      });
+      logging.expectNoLogging();
     });
 
     it('should log nothing on a successful remove', async () => {
@@ -683,10 +777,16 @@ describe('MovieService', () => {
       logging.expectNoLogging();
     });
 
-    itMapsDbErrors(
-      'remove',
-      (err) => mockMovieRepository.delete.mockRejectedValue(err),
-      () => service.remove(2),
-    );
+    describe('when the movie delete fails', () => {
+      itMapsDbErrors('remove', failMovieDelete, () => service.remove(2));
+    });
+
+    describe('when the showtime delete fails', () => {
+      itMapsDbErrors(
+        'remove',
+        (err) => mockTxManager.delete.mockRejectedValue(err),
+        () => service.remove(2),
+      );
+    });
   });
 });

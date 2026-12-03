@@ -133,7 +133,8 @@ export class AuditoriumService {
     return this.findOne(id);
   }
 
-  // Deletes the auditorium; its seats go with it (ON DELETE CASCADE).
+  // Deletes the auditorium; its seats go with it (ON DELETE CASCADE). Any
+  // showtime, past or future, blocks it (ON DELETE RESTRICT -> 409).
   async remove(id: number): Promise<void> {
     await this.findExisting(id);
 
@@ -160,16 +161,23 @@ export class AuditoriumService {
   // Maps a DB failure to an HTTP error. Logs only the error's name, message
   // and stack, never TypeORM's query or parameters. `name` is the only
   // unique column (the seat key is generated), so 23505 means a taken name.
+  // 23503 on remove means showtimes still reference the auditorium.
   private toHttpError(error: unknown, action: AuditoriumAction): HttpException {
     if (error instanceof HttpException) {
       return error;
     }
-    if (
-      error instanceof QueryFailedError &&
-      (error.driverError as { code?: string } | undefined)?.code === '23505'
-    ) {
+    const code =
+      error instanceof QueryFailedError
+        ? (error.driverError as { code?: string } | undefined)?.code
+        : undefined;
+    if (code === '23505') {
       return new ConflictException(
         'An auditorium with this name already exists',
+      );
+    }
+    if (code === '23503' && action === 'remove') {
+      return new ConflictException(
+        'Auditorium has showtimes and cannot be deleted',
       );
     }
 
