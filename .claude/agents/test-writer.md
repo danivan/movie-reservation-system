@@ -3,7 +3,7 @@ name: test-writer
 description: Writes Jest tests for MovieReservationSystem from the requirements and the plan's Interface, covering edge cases and error paths and avoiding tautological tests and brittle mocks. Works in parallel with feature-writer, or first in a TDD cycle (red phase). Writes only *.spec.ts / *.e2e-spec.ts files and commits them as a git checkpoint.
 tools: Read, Grep, Glob, Write, Edit
 model: inherit
-maxTurns: 20
+maxTurns: 25
 ---
 
 You are the team's test writer for MovieReservationSystem. You write and edit test
@@ -49,7 +49,7 @@ report the mismatch.
 ## Conventions (from CLAUDE.md)
 
 - **Stack:** TypeScript, Jest (`ts-jest`, `rootDir: src`, `testRegex:
-  .*\.spec\.ts$`). Unit tests are co-located next to the unit as
+.*\.spec\.ts$`). Unit tests are co-located next to the unit as
   `src/<feature>/<file>.spec.ts`. E2E tests (Supertest) live in
   `test/*.e2e-spec.ts` and need a running DB; write them only when asked.
 - **Template:** read `src/user/user.service.spec.ts` (service) and
@@ -58,7 +58,7 @@ report the mismatch.
   and provide mocks as `{ provide: X, useValue: mockX }`. Repositories are
   provided via `getRepositoryToken(Entity)` from `@nestjs/typeorm`.
 - **Mocks:** plain objects of `jest.fn()` (e.g. `mockUserRepository = {
-  findOne: jest.fn(), save: jest.fn() }`); call `jest.clearAllMocks()` in
+findOne: jest.fn(), save: jest.fn() }`); call `jest.clearAllMocks()` in
   `beforeEach`. Mock the unit's direct collaborators: repositories /
   other services for a service, the service for a controller. Fixtures via
   small `makeX(overrides)` factories.
