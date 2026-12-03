@@ -129,10 +129,10 @@ describe('MovieService', () => {
     ].includes(label),
   );
 
-  // Registers the shared write-error tests for one service method.
-  // `fail` makes the method's write call reject; `run` invokes the method.
-  const itMapsWriteErrors = (
-    action: 'create' | 'update' | 'remove',
+  // Registers the shared DB-error tests for one service method (reads too,
+  // G19). `fail` makes the method's DB call reject; `run` invokes it.
+  const itMapsDbErrors = (
+    action: 'create' | 'read' | 'update' | 'remove',
     fail: (err: unknown) => void,
     run: () => Promise<unknown>,
   ) => {
@@ -399,7 +399,7 @@ describe('MovieService', () => {
     });
 
     describe('when save fails', () => {
-      itMapsWriteErrors(
+      itMapsDbErrors(
         'create',
         (err) => mockTxRepository.save.mockRejectedValue(err),
         () =>
@@ -413,7 +413,7 @@ describe('MovieService', () => {
     });
 
     describe('when the lock query fails', () => {
-      itMapsWriteErrors(
+      itMapsDbErrors(
         'create',
         (err) => mockTxManager.query.mockRejectedValue(err),
         () =>
@@ -427,7 +427,7 @@ describe('MovieService', () => {
     });
 
     describe('when the duplicate check fails', () => {
-      itMapsWriteErrors(
+      itMapsDbErrors(
         'create',
         (err) => mockTxRepository.existsBy.mockRejectedValue(err),
         () =>
@@ -522,6 +522,22 @@ describe('MovieService', () => {
         message: 'Movie with ID 99 not found',
       });
     });
+
+    describe('DB errors', () => {
+      itMapsDbErrors(
+        'read',
+        (err) => mockMovieRepository.findOneBy.mockRejectedValue(err),
+        () => service.findOne(5),
+      );
+    });
+  });
+
+  describe('findAll DB errors', () => {
+    itMapsDbErrors(
+      'read',
+      (err) => mockMovieRepository.find.mockRejectedValue(err),
+      () => service.findAll({}),
+    );
   });
 
   describe('update', () => {
@@ -628,7 +644,7 @@ describe('MovieService', () => {
       logging.expectNoLogging();
     });
 
-    itMapsWriteErrors(
+    itMapsDbErrors(
       'update',
       (err) => mockMovieRepository.update.mockRejectedValue(err),
       () =>
@@ -667,7 +683,7 @@ describe('MovieService', () => {
       logging.expectNoLogging();
     });
 
-    itMapsWriteErrors(
+    itMapsDbErrors(
       'remove',
       (err) => mockMovieRepository.delete.mockRejectedValue(err),
       () => service.remove(2),

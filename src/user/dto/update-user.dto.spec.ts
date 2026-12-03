@@ -1,5 +1,7 @@
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
+import { BadRequestException, ValidationPipe } from '@nestjs/common';
+import { validationPipeOptions } from 'src/validation-pipe.options';
 import { UpdateUserDto } from './update-user.dto';
 
 const invalidProperties = async (body: Record<string, unknown>) => {
@@ -9,24 +11,36 @@ const invalidProperties = async (body: Record<string, unknown>) => {
 
 describe('UpdateUserDto', () => {
   describe('isAdmin', () => {
+    // Roles change only through PATCH /user/:id/role (last-admin guard).
+    it.each([true, false])(
+      'should reject isAdmin %p under the global pipe options',
+      async (isAdmin) => {
+        const pipe = new ValidationPipe(validationPipeOptions);
+
+        await expect(
+          pipe.transform(
+            { isAdmin },
+            { type: 'body', metatype: UpdateUserDto },
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      },
+    );
+
+    it('should still accept a valid field under the global pipe options', async () => {
+      const pipe = new ValidationPipe(validationPipeOptions);
+
+      await expect(
+        pipe.transform(
+          { firstname: 'Jane' },
+          { type: 'body', metatype: UpdateUserDto },
+        ),
+      ).resolves.toEqual({ firstname: 'Jane' });
+    });
+
     it('should not add an isAdmin key when only password is given', () => {
       const dto = plainToInstance(UpdateUserDto, { password: 'x'.repeat(8) });
 
       expect(dto).not.toHaveProperty('isAdmin');
-    });
-
-    it('should keep isAdmin true when it is given', () => {
-      const dto = plainToInstance(UpdateUserDto, { isAdmin: true });
-
-      expect(dto.isAdmin).toBe(true);
-    });
-
-    it('should accept isAdmin true with no validation errors', async () => {
-      const errors = await validate(
-        plainToInstance(UpdateUserDto, { isAdmin: true }),
-      );
-
-      expect(errors).toEqual([]);
     });
   });
 
@@ -55,7 +69,7 @@ describe('UpdateUserDto', () => {
   });
 
   describe('explicit null', () => {
-    it.each(['firstname', 'lastname', 'email', 'password', 'isAdmin'])(
+    it.each(['firstname', 'lastname', 'email', 'password'])(
       'should reject %s set to null',
       async (field) => {
         expect(await invalidProperties({ [field]: null })).toContain(field);

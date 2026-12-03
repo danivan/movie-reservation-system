@@ -57,14 +57,23 @@ export class MovieService {
   }
 
   async findAll(query: FindMoviesQueryDto): Promise<Movie[]> {
-    return this.movieRepository.find({
-      where: query.genre === undefined ? {} : { genre: query.genre },
-      order: { title: 'ASC', id: 'ASC' },
-    });
+    try {
+      return await this.movieRepository.find({
+        where: query.genre === undefined ? {} : { genre: query.genre },
+        order: { title: 'ASC', id: 'ASC' },
+      });
+    } catch (error) {
+      throw this.toHttpError(error, 'read');
+    }
   }
 
   async findOne(id: number): Promise<Movie> {
-    const movie = await this.movieRepository.findOneBy({ id });
+    let movie: Movie | null;
+    try {
+      movie = await this.movieRepository.findOneBy({ id });
+    } catch (error) {
+      throw this.toHttpError(error, 'read');
+    }
     if (!movie) {
       throw new NotFoundException(`Movie with ID ${id} not found`);
     }
@@ -97,14 +106,14 @@ export class MovieService {
     }
   }
 
-  // Maps a write failure to an HTTP error. Logs only the error's name,
+  // Maps a DB failure to an HTTP error. Logs only the error's name,
   // message and stack: TypeORM's query/parameters hold the request data.
   // Movie has no unique column, so a 23505 is unexpected and becomes a 500;
   // duplicates are caught in create() as a ConflictException, which passes
   // through here unchanged.
   private toHttpError(
     error: unknown,
-    action: 'create' | 'update' | 'remove',
+    action: 'create' | 'read' | 'update' | 'remove',
   ): HttpException {
     if (error instanceof HttpException) {
       return error;

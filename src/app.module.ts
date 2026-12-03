@@ -4,9 +4,9 @@ import { AppService } from './app.service';
 import { UserModule } from './user/user.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { User } from './user/entities/user.entity';
-import { Movie } from './movie/entities/movie.entity';
+import { buildTypeOrmOptions } from './database/typeorm-options';
 import { MovieModule } from './movie/movie.module';
+import { AuditoriumModule } from './auditorium/auditorium.module';
 import { AuthModule } from './auth/auth.module';
 import { APP_GUARD, APP_PIPE } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -19,19 +19,15 @@ import { validationPipeOptions } from './validation-pipe.options';
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       useFactory: (configService: ConfigService) => ({
-        type: 'postgres',
-        host: configService.get<string>('DB_HOST'),
-        port: configService.get<number>('DB_PORT'),
-        username: configService.get<string>('DB_USERNAME'),
-        password: configService.get<string>('DB_PASSWORD'),
-        database: configService.get<string>('DB_NAME'),
-        entities: [User, Movie],
-        synchronize: true,
+        ...buildTypeOrmOptions((key) => configService.get<string>(key)),
+        // Apply pending migrations at startup, before the app serves requests.
+        migrationsRun: true,
       }),
       inject: [ConfigService],
     }),
     UserModule,
     MovieModule,
+    AuditoriumModule,
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,

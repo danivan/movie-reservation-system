@@ -3,6 +3,13 @@ export enum Role {
   ADMIN = 'admin',
 }
 
+// What JwtStrategy.validate puts on req.user; read it with @CurrentUser().
+export interface AuthUser {
+  id: number;
+  username: string;
+  isAdmin: boolean;
+}
+
 export enum Genre {
   ACTION = 'action',
   ANIMATION = 'animation',

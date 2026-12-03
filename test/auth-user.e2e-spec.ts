@@ -6,6 +6,7 @@ import { DataSource, ILike } from 'typeorm';
 import { AppModule } from './../src/app.module';
 import { User } from './../src/user/entities/user.entity';
 import { spyOnAllLogging } from './utils/spy-on-logging';
+import { resetThrottle } from './utils/reset-throttle';
 
 // Every user created by this suite gets an email with this prefix, so
 // afterAll can remove exactly the rows this run created.
@@ -87,6 +88,13 @@ describe('Auth & User (e2e)', () => {
 
     const res = await login(admin.email, ADMIN_PASSWORD).expect(201);
     adminToken = res.body.access_token;
+  });
+
+  // The suite logs in far more often than POST /auth/login's 10 per minute
+  // allows; each test starts from empty counters. The 'login rate limit'
+  // block tests the limit itself.
+  beforeEach(() => {
+    resetThrottle(app);
   });
 
   afterAll(async () => {
@@ -620,6 +628,154 @@ describe('Auth & User (e2e)', () => {
       const row = await users().findOneBy({ id: other.id });
       expect(row).not.toBeNull();
     });
+
+    it('should forbid a non-admin from listing users with 403', async () => {
+      await authed(request(server()).get('/user'), userToken).expect(403);
+    });
+
+    it("should forbid a non-admin from reading another user's account with 403", async () => {
+      const other = await seedUser();
+
+      const res = await authed(
+        request(server()).get(`/user/${other.id}`),
+        userToken,
+      ).expect(403);
+
+      expect(JSON.stringify(res.body)).not.toContain(other.email);
+    });
+
+    it('should let a non-admin read their own account by id, without password', async () => {
+      const res = await authed(
+        request(server()).get(`/user/${userId}`),
+        userToken,
+      ).expect(200);
+
+      expect(res.body.id).toBe(userId);
+      expect(res.body).not.toHaveProperty('password');
+    });
+
+    it('should forbid a non-admin from changing a role with 403', async () => {
+      await authed(
+        request(server()).patch(`/user/${userId}/role`).send({ isAdmin: true }),
+        userToken,
+      ).expect(403);
+
+      const row = await users().findOneByOrFail({ id: userId });
+      expect(row.isAdmin).toBe(false);
+    });
+  });
+
+  describe('GET /user/me', () => {
+    it("should return the caller's own account without password", async () => {
+      const { id, token } = await seedLoggedInUser();
+
+      const res = await authed(request(server()).get('/user/me'), token).expect(
+        200,
+      );
+
+      expect(res.body.id).toBe(id);
+      expect(res.body.isAdmin).toBe(false);
+      expect(res.body).not.toHaveProperty('password');
+    });
+
+    it('should return 401 without a token', async () => {
+      await request(server()).get('/user/me').expect(401);
+    });
+  });
+
+  describe('PATCH /user/:id/role', () => {
+    const setRole = (id: number | string, body: Record<string, unknown>) =>
+      authed(
+        request(server()).patch(`/user/${id}/role`).send(body),
+        adminToken,
+      );
+
+    it('should promote a user, return it without password, and grant admin to their existing token at once', async () => {
+      const { id, token } = await seedLoggedInUser();
+      // Precondition: the token is not admin yet.
+      await authed(request(server()).get('/user'), token).expect(403);
+
+      const res = await setRole(id, { isAdmin: true }).expect(200);
+
+      expect(res.body).toMatchObject({ id, isAdmin: true });
+      expect(res.body).not.toHaveProperty('password');
+      expect((await users().findOneByOrFail({ id })).isAdmin).toBe(true);
+      // Roles come from the DB, not the token.
+      await authed(request(server()).get('/user'), token).expect(200);
+    });
+
+    it('should demote an admin and revoke admin from their existing token at once', async () => {
+      const { id, token } = await seedLoggedInUser();
+      await setRole(id, { isAdmin: true }).expect(200);
+      await authed(request(server()).get('/user'), token).expect(200);
+
+      const res = await setRole(id, { isAdmin: false }).expect(200);
+
+      expect(res.body.isAdmin).toBe(false);
+      await authed(request(server()).get('/user'), token).expect(403);
+    });
+
+    it('should be a 200 no-op when the role is unchanged', async () => {
+      const user = await seedUser();
+
+      const res = await setRole(user.id, { isAdmin: false }).expect(200);
+
+      expect(res.body.isAdmin).toBe(false);
+    });
+
+    it.each([
+      ['missing', {}],
+      ['a string', { isAdmin: 'false' }],
+      ['null', { isAdmin: null }],
+      ['with an extra field', { isAdmin: true, email: 'x@y.dev' }],
+    ])('should reject a body with isAdmin %s with 400', async (_l, body) => {
+      const user = await seedUser();
+
+      await setRole(user.id, body).expect(400);
+
+      expect((await users().findOneByOrFail({ id: user.id })).isAdmin).toBe(
+        false,
+      );
+    });
+
+    it('should return 404 for an unknown id', async () => {
+      const id = await deletedUserId();
+
+      await setRole(id, { isAdmin: true }).expect(404);
+    });
+
+    it('should return 400 for a non-decimal id', async () => {
+      await setRole('0x10', { isAdmin: true }).expect(400);
+    });
+  });
+
+  describe('PATCH /user/:id isAdmin', () => {
+    it.each([true, false])(
+      'should reject isAdmin %p in the generic update with 400, even from an admin',
+      async (isAdmin) => {
+        const user = await seedUser();
+
+        await authed(
+          request(server()).patch(`/user/${user.id}`).send({ isAdmin }),
+          adminToken,
+        ).expect(400);
+
+        expect((await users().findOneByOrFail({ id: user.id })).isAdmin).toBe(
+          false,
+        );
+      },
+    );
+  });
+
+  describe('token of a deleted user', () => {
+    it('should be rejected with 401', async () => {
+      const { id, token } = await seedLoggedInUser();
+      await authed(request(server()).get('/user/me'), token).expect(200);
+
+      await users().delete({ id });
+
+      await authed(request(server()).get('/user/me'), token).expect(401);
+    });
   });
 
   describe('POST /auth/login', () => {
@@ -721,6 +877,36 @@ describe('Auth & User (e2e)', () => {
       ).expect(200);
 
       logging.expectNoLogging();
+    });
+  });
+
+  // Keep this last: it exhausts POST /auth/login's per-IP quota.
+  describe('login rate limit', () => {
+    it('should allow 10 login attempts per minute and give 429 on the 11th, even with correct credentials', async () => {
+      const { email } = await seedUser();
+      resetThrottle(app);
+
+      for (let i = 1; i <= 10; i++) {
+        const res = await login(email, 'wrong-password-1').expect(401);
+        expect(res.headers['x-ratelimit-remaining']).toBe(String(10 - i));
+      }
+
+      const blocked = await login(email, PASSWORD).expect(429);
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(blocked.body).not.toHaveProperty('access_token');
+    });
+
+    it('should not rate-limit register', async () => {
+      resetThrottle(app);
+
+      const res = await register({
+        firstname: 'Rita',
+        lastname: 'Register',
+        email: uniqueEmail(),
+        password: PASSWORD,
+      }).expect(201);
+
+      expect(res.headers['x-ratelimit-limit']).toBeUndefined();
     });
   });
 });

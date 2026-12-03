@@ -21,9 +21,12 @@ describe('UserController', () => {
     create: jest.fn(),
     findAll: jest.fn(),
     findOne: jest.fn(),
+    findOneAsRequester: jest.fn(),
+    setRole: jest.fn(),
     update: jest.fn(),
     remove: jest.fn(),
   };
+  const requester = { id: 5, username: 'me@x.dev', isAdmin: false };
 
   // The metadata key and entry of the `id` route arg of a controller method.
   const idRouteArg = (method: string): [string, RouteArg] | undefined => {
@@ -55,7 +58,7 @@ describe('UserController', () => {
   });
 
   describe('id param', () => {
-    const ID_METHODS = ['findOne', 'update', 'remove'];
+    const ID_METHODS = ['findOne', 'setRole', 'update', 'remove'];
 
     // A custom decorator is skipped by the global ValidationPipe, so the raw
     // string (not `+value`) reaches ParseIdPipe.
@@ -96,7 +99,7 @@ describe('UserController', () => {
   describe('roles', () => {
     // RolesGuard reads this metadata; the e2e authorization tests cover the
     // guard itself.
-    it.each(['create', 'update', 'remove'] as const)(
+    it.each(['create', 'findAll', 'setRole', 'update', 'remove'] as const)(
       'should restrict %s to admins',
       (method) => {
         const roles = Reflect.getMetadata(
@@ -107,18 +110,102 @@ describe('UserController', () => {
         expect(roles).toEqual([Role.ADMIN]);
       },
     );
+
+    // Any authenticated user; the service decides own-vs-other access.
+    it.each(['findMe', 'findOne'] as const)(
+      'should not restrict %s by role',
+      (method) => {
+        const roles = Reflect.getMetadata(
+          ROLES_KEY,
+          UserController.prototype[method],
+        );
+
+        expect(roles).toBeUndefined();
+      },
+    );
+  });
+
+  describe('route order', () => {
+    // Express matches in declaration order: after ':id', '/user/me' would
+    // reach ParseIdPipe and give 400.
+    it('should declare findMe before findOne', () => {
+      const methods = Object.getOwnPropertyNames(UserController.prototype);
+
+      expect(methods.indexOf('findMe')).toBeGreaterThan(-1);
+      expect(methods.indexOf('findMe')).toBeLessThan(
+        methods.indexOf('findOne'),
+      );
+    });
+
+    it('should declare setRole before update', () => {
+      const methods = Object.getOwnPropertyNames(UserController.prototype);
+
+      expect(methods.indexOf('setRole')).toBeLessThan(
+        methods.indexOf('update'),
+      );
+    });
+  });
+
+  describe('current user param', () => {
+    it.each(['findMe', 'findOne'])(
+      'should bind req.user as a custom route arg of %s',
+      (method) => {
+        const args: Record<string, RouteArg> =
+          Reflect.getMetadata(ROUTE_ARGS_METADATA, UserController, method) ??
+          {};
+        const userArg = Object.values(args).find(
+          (arg) => arg.data === undefined && arg.factory,
+        );
+        const ctx = {
+          switchToHttp: () => ({ getRequest: () => ({ user: requester }) }),
+        };
+
+        expect(userArg?.factory?.(undefined, ctx)).toBe(requester);
+      },
+    );
+  });
+
+  describe('findMe', () => {
+    it("should return the caller's own user by their id", async () => {
+      const user = { id: 5, email: 'me@x.dev' };
+      mockUserService.findOne.mockResolvedValue(user);
+
+      const result = await controller.findMe(requester);
+
+      expect(mockUserService.findOne).toHaveBeenCalledWith(5);
+      expect(result).toEqual(user);
+    });
   });
 
   describe('findOne', () => {
-    it('should pass the numeric id to the service and return its user', async () => {
+    it('should pass the numeric id and the requester to the service and return its user', async () => {
       const user = { id: 1, email: 'test@example.com' };
-      mockUserService.findOne.mockResolvedValue(user);
+      mockUserService.findOneAsRequester.mockResolvedValue(user);
 
-      const result = await controller.findOne(1);
+      const result = await controller.findOne(1, requester);
 
-      expect(mockUserService.findOne).toHaveBeenCalledWith(1);
+      expect(mockUserService.findOneAsRequester).toHaveBeenCalledWith(
+        1,
+        requester,
+      );
+      expect(mockUserService.findOne).not.toHaveBeenCalled();
       expect(result).toEqual(user);
     });
+  });
+
+  describe('setRole', () => {
+    it.each([true, false])(
+      'should pass the id and isAdmin %p to the service and return its user',
+      async (isAdmin) => {
+        const user = { id: 3, isAdmin };
+        mockUserService.setRole.mockResolvedValue(user);
+
+        const result = await controller.setRole(3, { isAdmin });
+
+        expect(mockUserService.setRole).toHaveBeenCalledWith(3, isAdmin);
+        expect(result).toEqual(user);
+      },
+    );
   });
 
   describe('update', () => {

@@ -20,6 +20,11 @@ npm run test:e2e            # e2e (test/*.e2e-spec.ts), needs a running DB
 npm run test:cov
 npm run lint                # eslint WITH --fix
 npm run format              # prettier --write src + test
+npm run seed                # create the initial admin from ADMIN_* (idempotent)
+npm run migration:generate -- src/database/migrations/<Name>   # diff entities vs DB
+npm run migration:check     # fails if entities and migrations disagree
+npm run migration:run       # also runs automatically at app startup
+npm run migration:revert
 ```
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on push/PR to `main` with the Node version from `.nvmrc`: `npm ci` → `npx eslint "{src,apps,libs,test}/**/*.ts"` (no `--fix`) → `npm test` → `npm run build`. Run the same three checks locally before committing.
@@ -33,6 +38,7 @@ Loaded via `ConfigModule.forRoot({ isGlobal: true, cache: true })` from `.env` (
 | `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `DB_NAME` | TypeORM ([src/app.module.ts](src/app.module.ts)) and docker-compose                                                |
 | `JWT_SECRET`, `JWT_EXPIRATION`                                | `JwtModule` / `JwtStrategy`; **required** (read with `getOrThrow`, so the app fails at startup if they're missing) |
 | `JWT_SALT_OR_ROUNDS`                                          | bcrypt salt rounds in `UserService`; integer 10–15 (default 10), validated once, else the app fails at startup     |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD`                               | `npm run seed` only; required there, validated with `CreateUserDto` rules, never logged                            |
 | `PORT`                                                        | HTTP port (default 3000)                                                                                           |
 
 ## Architecture
@@ -40,27 +46,34 @@ Loaded via `ConfigModule.forRoot({ isGlobal: true, cache: true })` from `.env` (
 ```
 src/
   main.ts                  bootstrap
-  app.module.ts            TypeORM config, global guards (APP_GUARD) and ValidationPipe (APP_PIPE)
+  app.module.ts            global guards (APP_GUARD), ValidationPipe (APP_PIPE); TypeORM via database/typeorm-options
+  database/                typeorm-options.ts (ENTITIES, MIGRATIONS), data-source.ts (CLI), migrations/, seed.*
   validation-pipe.options.ts  shared ValidationPipe options (whitelist, forbidNonWhitelisted, transform)
   app.controller.ts        POST /auth/login, POST /auth/register
   auth/                    AuthService, Passport local + JWT strategies, guards, dto/register.dto.ts
   user/                    UserModule: controller, service, dto/, entities/
   movie/                   MovieModule: public reads, admin writes; controller, service, dto/, entities/
+  auditorium/              AuditoriumModule: Auditorium + Seat entities; public reads, admin writes
   common/                  shared helpers, e.g. string-validation.ts (trim, NO_NUL) for DTOs
   pipes/                   ParseIdPipe (numeric ids within the Postgres integer range)
-  decorators/              @Public(), @Roles(...), @IdParam()
-  types/index.ts           shared enums (Role, Genre)
+  decorators/              @Public(), @Roles(...), @IdParam(), @CurrentUser()
+  types/index.ts           shared enums (Role, Genre) and AuthUser (req.user)
 test/                      e2e tests + jest-e2e.json; utils/ holds shared test helpers
 ```
 
 - **Auth is global.** `JwtAuthGuard` and `RolesGuard` are registered as `APP_GUARD`, so every route requires a Bearer JWT unless marked `@Public()`. Restrict to admins with `@Roles(Role.ADMIN)`. Catalogue resources follow `MovieController`: `@Public()` on the `GET` routes and `@Roles(Role.ADMIN)` on every write.
-- **Rate limiting** is opt-in per route. `ThrottlerModule.forRoot` is registered in `app.module.ts`, but `ThrottlerGuard` is not an `APP_GUARD`. A route opts in with `@UseGuards(ThrottlerGuard)` + `@Throttle(...)` (today only `GET /movie`: 100 per 60 s per client IP). Counts are in-memory per app instance and keyed on `req.ip`, so behind a proxy `trust proxy` must be set. In controller unit tests, stub the guard with `overrideGuard(ThrottlerGuard)`.
+- **Auditoriums and seats:** `POST /auditorium` `{ name, rows ≤ 50, seatsPerRow ≤ 100 }` creates the auditorium and all its seats (1-based `row`, `number`) in one transaction. The layout is fixed after that: `UpdateAuditoriumDto` accepts only `name`, because showtimes and reservations reference individual seat ids. `capacity` is a serialized getter (`rows * seatsPerRow`). `GET /auditorium/:id` includes the ordered seats; the list doesn't. Deleting an auditorium cascades to its seats (Phase 3 will block this once showtimes exist).
+- **User access:** `GET /user` is admin-only. `GET /user/:id` is for admins or the account owner (`UserService.findOneAsRequester`, 403 before any lookup). `GET /user/me` returns the caller. Read the caller with `@CurrentUser() user: AuthUser`.
+- **Rate limiting** is opt-in per route. `ThrottlerModule.forRoot` is registered in `app.module.ts`, but `ThrottlerGuard` is not an `APP_GUARD`. A route opts in with `@UseGuards(ThrottlerGuard)` + `@Throttle(...)`. Today that is `GET /movie` (100 per 60 s) and `POST /auth/login` (10 per 60 s, with `ThrottlerGuard` listed before `LocalAuthGuard` so a blocked attempt never reaches bcrypt), per client IP. Counts are in-memory per app instance and keyed on `req.ip`, so behind a proxy `trust proxy` must be set. In controller unit tests, stub the guard with `overrideGuard(ThrottlerGuard)`. In e2e suites, `resetThrottle(app)` from `test/utils/reset-throttle.ts` empties the counters.
 - **Validation is global and strict.** `APP_PIPE` applies `validationPipeOptions`, so request bodies must match their DTO's class-validator rules and unknown fields get a 400. Register with `RegisterDto` (no `isAdmin`); `signUp` also forces `isAdmin: false`. Login (passport-local) runs before pipes, so `AuthService.validateUser` type-checks its own inputs and rejects NUL bytes. Names reject NUL bytes too, because Postgres text columns can't store U+0000.
 - **Params:** with `transform: true`, the global pipe coerces `@Param`/`@Query` values typed `number` with `+value`, so `0x10` becomes 16 before any param pipe sees it. Use `@IdParam()` from `src/decorators/id-param.decorator.ts` for `:id`. It is a custom decorator, so the global pipe skips it and `ParseIdPipe` receives the raw string: decimal digits only, in the range 1–2147483647.
 - **Passwords** are hashed only in `UserService` (`create`, `update`, and the public `hashPassword`). Never hash elsewhere, and never store a plaintext password.
 - **Login** trims and lowercases the email, and returns the same 401 for unknown emails and wrong passwords. An unknown email is compared against a dummy hash (warmed in `onModuleInit`), so the two cases take comparable time.
-- **Roles** are derived from `User.isAdmin` (boolean), mapped to the `Role` enum (`user` | `admin`) in `RolesGuard`. The JWT payload is `{ email, sub: id, isAdmin }`, and `JwtStrategy.validate` exposes `req.user = { id, username, isAdmin }`.
-- **Persistence:** TypeORM repositories injected with `@InjectRepository(Entity)`. Each entity must be registered both in the feature module (`TypeOrmModule.forFeature([...])`) and in the `entities` array in `app.module.ts`. `synchronize: true` is on (dev only; no migrations yet).
+- **Roles** are derived from `User.isAdmin` (boolean), mapped to the `Role` enum (`user` | `admin`) in `RolesGuard`. The JWT payload is `{ email, sub: id, isAdmin }`, but `JwtStrategy.validate` reloads the user by `sub` on every request and builds `req.user = { id, username, isAdmin }` from the DB row. So a role change or deletion applies to the next request, and a deleted user's token gets 401. Never trust the token's `isAdmin`.
+- **Role changes** go only through `PATCH /user/:id/role` `{ isAdmin }` (admin-only). `UpdateUserDto` omits `isAdmin`, so the generic PATCH gives 400 for it. `UserService.setRole` and `remove` refuse (409) to demote or delete the last admin. Both run under `pg_advisory_xact_lock(hashtext('user:admins'))` in `READ COMMITTED` (same reasoning as the movie duplicate check), so two concurrent requests can't remove the last two admins.
+- **Initial admin:** `npm run seed` creates it from `ADMIN_EMAIL`/`ADMIN_PASSWORD` (through `UserService.create`, so hashing stays there). It is a no-op once any admin exists, and it refuses (exit 1) to promote an existing non-admin with that email, because whoever registered it knows its password.
+- **Persistence:** TypeORM repositories injected with `@InjectRepository(Entity)`. Each entity must be registered both in the feature module (`TypeOrmModule.forFeature([...])`) and in `ENTITIES` in `src/database/typeorm-options.ts`, which both the app and the CLI data source use.
+- **Migrations:** `synchronize` is off in every environment. The app runs pending migrations at startup (`migrationsRun: true`, also in e2e). After changing an entity, run `npm run migration:generate -- src/database/migrations/<Name>`, review the SQL, and add the class to `MIGRATIONS` in `typeorm-options.ts` (explicit list, no glob). Then `npm run migration:check` should report no changes. Things TypeORM can't diff (extensions such as `btree_gist`, exclusion constraints, backfills) are hand-written in a migration. The baseline migration is idempotent, so databases that `synchronize` built adopt it unchanged. That also means it can't reveal a mismatch on such a database, so verify schema changes against a fresh, empty database too. Its `down()` throws, because reverting it would drop all data. TypeORM takes no lock around startup migrations, so with more than one instance, run `migration:run` as a single deploy step before scaling out. `seed`/`migration:*` need dev dependencies (ts-node); in a production image use `npm run seed:prod` after `npm run build`.
 - **Serialization:** sensitive columns use `@Exclude()` (e.g. `User.password`). Controllers that return entities need `@UseInterceptors(ClassSerializerInterceptor)`.
 
 ## Code formatting & conventions
@@ -90,12 +103,12 @@ test/                      e2e tests + jest-e2e.json; utils/ holds shared test h
   - Do not throw bare `Error` in request paths; it becomes a 500 with no useful message. Startup config validation is the one exception.
 - **Logging:**
   - Never log request bodies, JWT payloads, `req.user`, emails or password hashes. No `console.*` in production code.
-  - Known gap (SPEC G19): an unexpected DB failure on an unwrapped read path (`UserService` and `MovieService` `findOne`/`findAll`, `findOneByEmail`) still reaches Nest's default exception handler, which logs the whole `QueryFailedError`, including its parameters.
+  - Wrap reads as well as writes: every repository call goes through `try/catch` → `toHttpError(error, 'read' | ...)`. An unwrapped DB failure reaches Nest's default exception handler, which logs the whole `QueryFailedError`, including its parameters (G19).
   - Use Nest `Logger`, logging only an error's name, message and stack, never TypeORM's `query` or `parameters`.
   - Names and other free text reject NUL bytes via `NO_NUL` from `src/common/string-validation.ts`; don't redefine it per DTO.
 - **Library type mismatches:** when a config string must satisfy a narrower library type, cast at the call site with that library's own type (e.g. `as JwtSignOptions['expiresIn']` in [src/auth/auth.module.ts](src/auth/auth.module.ts)) rather than `any`.
 - **Async:** `async/await` everywhere; annotate service return types (`Promise<User>`).
-- **Config:** read config via `ConfigService`, never `process.env` outside `main.ts`. Use `configService.getOrThrow<string>('KEY')` for required values (NestJS 12's `@nestjs/jwt` and `passport-jwt` types reject `string | undefined`), and `get<T>()` only when there's a fallback (e.g. `JWT_SALT_OR_ROUNDS`). Use `forRootAsync`/`registerAsync` + `useFactory` for config-driven modules.
+- **Config:** read config via `ConfigService`, never `process.env` outside the non-Nest entry points (`main.ts`, `src/database/data-source.ts`). Use `configService.getOrThrow<string>('KEY')` for required values (NestJS 12's `@nestjs/jwt` and `passport-jwt` types reject `string | undefined`), and `get<T>()` only when there's a fallback (e.g. `JWT_SALT_OR_ROUNDS`). Use `forRootAsync`/`registerAsync` + `useFactory` for config-driven modules.
 - **Metadata decorators:** export a key constant plus a `SetMetadata` wrapper (see [src/decorators/](src/decorators/)).
 
 ### Testing
