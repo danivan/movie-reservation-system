@@ -53,6 +53,7 @@ src/
   auth/                    AuthService, Passport local + JWT strategies, guards, dto/register.dto.ts
   user/                    UserModule: controller, service, dto/, entities/
   movie/                   MovieModule: public reads, admin writes; controller, service, dto/, entities/
+  auditorium/              AuditoriumModule: Auditorium + Seat entities; public reads, admin writes
   common/                  shared helpers, e.g. string-validation.ts (trim, NO_NUL) for DTOs
   pipes/                   ParseIdPipe (numeric ids within the Postgres integer range)
   decorators/              @Public(), @Roles(...), @IdParam(), @CurrentUser()
@@ -61,6 +62,7 @@ test/                      e2e tests + jest-e2e.json; utils/ holds shared test h
 ```
 
 - **Auth is global.** `JwtAuthGuard` and `RolesGuard` are registered as `APP_GUARD`, so every route requires a Bearer JWT unless marked `@Public()`. Restrict to admins with `@Roles(Role.ADMIN)`. Catalogue resources follow `MovieController`: `@Public()` on the `GET` routes and `@Roles(Role.ADMIN)` on every write.
+- **Auditoriums and seats:** `POST /auditorium` `{ name, rows ≤ 50, seatsPerRow ≤ 100 }` creates the auditorium and all its seats (1-based `row`, `number`) in one transaction. The layout is fixed after that: `UpdateAuditoriumDto` accepts only `name`, because showtimes and reservations reference individual seat ids. `capacity` is a serialized getter (`rows * seatsPerRow`). `GET /auditorium/:id` includes the ordered seats; the list doesn't. Deleting an auditorium cascades to its seats (Phase 3 will block this once showtimes exist).
 - **User access:** `GET /user` is admin-only. `GET /user/:id` is for admins or the account owner (`UserService.findOneAsRequester`, 403 before any lookup). `GET /user/me` returns the caller. Read the caller with `@CurrentUser() user: AuthUser`.
 - **Rate limiting** is opt-in per route. `ThrottlerModule.forRoot` is registered in `app.module.ts`, but `ThrottlerGuard` is not an `APP_GUARD`. A route opts in with `@UseGuards(ThrottlerGuard)` + `@Throttle(...)`. Today that is `GET /movie` (100 per 60 s) and `POST /auth/login` (10 per 60 s, with `ThrottlerGuard` listed before `LocalAuthGuard` so a blocked attempt never reaches bcrypt), per client IP. Counts are in-memory per app instance and keyed on `req.ip`, so behind a proxy `trust proxy` must be set. In controller unit tests, stub the guard with `overrideGuard(ThrottlerGuard)`. In e2e suites, `resetThrottle(app)` from `test/utils/reset-throttle.ts` empties the counters.
 - **Validation is global and strict.** `APP_PIPE` applies `validationPipeOptions`, so request bodies must match their DTO's class-validator rules and unknown fields get a 400. Register with `RegisterDto` (no `isAdmin`); `signUp` also forces `isAdmin: false`. Login (passport-local) runs before pipes, so `AuthService.validateUser` type-checks its own inputs and rejects NUL bytes. Names reject NUL bytes too, because Postgres text columns can't store U+0000.

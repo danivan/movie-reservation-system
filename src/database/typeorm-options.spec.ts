@@ -3,6 +3,9 @@ import { User } from '../user/entities/user.entity';
 import { Movie } from '../movie/entities/movie.entity';
 import { buildTypeOrmOptions, ENTITIES, MIGRATIONS } from './typeorm-options';
 import { Baseline1796283363136 } from './migrations/1796283363136-Baseline';
+import { AuditoriumSeat1796287418155 } from './migrations/1796287418155-AuditoriumSeat';
+import { Auditorium } from '../auditorium/entities/auditorium.entity';
+import { Seat } from '../auditorium/entities/seat.entity';
 
 describe('buildTypeOrmOptions', () => {
   const build = (env: Record<string, string>) =>
@@ -43,12 +46,18 @@ describe('buildTypeOrmOptions', () => {
   });
 
   it('should register every entity', () => {
-    expect(ENTITIES).toEqual(expect.arrayContaining([User, Movie]));
+    expect(ENTITIES).toEqual(
+      expect.arrayContaining([User, Movie, Auditorium, Seat]),
+    );
     expect(build(ENV).entities).toBe(ENTITIES);
   });
 
   it('should register every migration', () => {
-    expect(MIGRATIONS).toEqual(expect.arrayContaining([Baseline1796283363136]));
+    // Timestamp order, which is also the order they must run in.
+    expect(MIGRATIONS).toEqual([
+      Baseline1796283363136,
+      AuditoriumSeat1796287418155,
+    ]);
     expect(build(ENV).migrations).toBe(MIGRATIONS);
   });
 });
