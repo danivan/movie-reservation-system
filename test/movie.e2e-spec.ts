@@ -1,5 +1,4 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { getStorageToken, ThrottlerStorageService } from '@nestjs/throttler';
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { randomBytes } from 'crypto';
@@ -9,6 +8,7 @@ import { User } from 'src/user/entities/user.entity';
 import { Movie } from 'src/movie/entities/movie.entity';
 import { Genre } from 'src/types';
 import { spyOnAllLogging } from './utils/spy-on-logging';
+import { resetThrottle } from './utils/reset-throttle';
 
 // Every user and movie created by this suite gets this prefix (on the email
 // or the title), so afterAll removes exactly the rows this run created. It
@@ -750,13 +750,8 @@ describe('Movie (e2e)', () => {
 
     it('should allow exactly 100 GET /movie requests, give 429 on the 101st, and not throttle GET /movie/:id', async () => {
       // Start from an empty counter, so earlier tests' hits (and their 60 s
-      // expiry during this loop) can't move the boundary. storage.clear()
-      // is not enough: the count is rebuilt from a second map of hit
-      // expirations. onApplicationShutdown() clears both, and the sweep
-      // timer restarts on the next hit.
-      app
-        .get<ThrottlerStorageService>(getStorageToken())
-        .onApplicationShutdown();
+      // expiry during this loop) can't move the boundary.
+      resetThrottle(app);
 
       for (let i = 1; i <= 100; i++) {
         const res = await request(server()).get('/movie').expect(200);

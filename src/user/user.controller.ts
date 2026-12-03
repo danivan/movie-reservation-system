@@ -11,9 +11,11 @@ import {
 import { UserService } from './user.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
-import { Role } from 'src/types';
+import { UpdateUserRoleDto } from './dto/update-user-role.dto';
+import { AuthUser, Role } from 'src/types';
 import { Roles } from 'src/decorators/role.decorator';
 import { IdParam } from 'src/decorators/id-param.decorator';
+import { CurrentUser } from 'src/decorators/current-user.decorator';
 
 @Controller('user')
 @UseInterceptors(ClassSerializerInterceptor)
@@ -27,13 +29,26 @@ export class UserController {
   }
 
   @Get()
+  @Roles(Role.ADMIN)
   findAll() {
     return this.userService.findAll();
   }
 
+  // Declared before ':id' so 'me' is not matched as an id.
+  @Get('me')
+  findMe(@CurrentUser() requester: AuthUser) {
+    return this.userService.findOne(requester.id);
+  }
+
   @Get(':id')
-  findOne(@IdParam() id: number) {
-    return this.userService.findOne(id);
+  findOne(@IdParam() id: number, @CurrentUser() requester: AuthUser) {
+    return this.userService.findOneAsRequester(id, requester);
+  }
+
+  @Patch(':id/role')
+  @Roles(Role.ADMIN)
+  setRole(@IdParam() id: number, @Body() dto: UpdateUserRoleDto) {
+    return this.userService.setRole(id, dto.isAdmin);
   }
 
   @Patch(':id')

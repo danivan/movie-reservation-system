@@ -1,6 +1,9 @@
-import { PartialType } from '@nestjs/mapped-types';
+import { OmitType, PartialType } from '@nestjs/mapped-types';
 import { CreateUserDto } from './create-user.dto';
 
-export class UpdateUserDto extends PartialType(CreateUserDto, {
-  skipNullProperties: false,
-}) {}
+// isAdmin is left out: roles change only through PATCH /user/:id/role,
+// which guards the last admin.
+export class UpdateUserDto extends PartialType(
+  OmitType(CreateUserDto, ['isAdmin'] as const),
+  { skipNullProperties: false },
+) {}
