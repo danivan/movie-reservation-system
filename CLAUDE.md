@@ -39,6 +39,8 @@ Loaded via `ConfigModule.forRoot({ isGlobal: true, cache: true })` from `.env` (
 | `JWT_SECRET`, `JWT_EXPIRATION`                                | `JwtModule` / `JwtStrategy`; **required** (read with `getOrThrow`, so the app fails at startup if they're missing) |
 | `JWT_SALT_OR_ROUNDS`                                          | bcrypt salt rounds in `UserService`; integer 10–15 (default 10), validated once, else the app fails at startup     |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`                               | `npm run seed` only; required there, validated with `CreateUserDto` rules, never logged                            |
+| `APP_TIMEZONE`                                                | Day bounds for `GET /showtime?date=`; `UTC` or an IANA `Area/Location` name (default `UTC`), validated at startup  |
+| `CLEANUP_BUFFER_MIN`                                          | Minutes added to a movie's duration for a showtime's `endsAt`; integer 0–120 (default 15), validated at startup    |
 | `PORT`                                                        | HTTP port (default 3000)                                                                                           |
 
 ## Architecture
@@ -54,6 +56,7 @@ src/
   user/                    UserModule: controller, service, dto/, entities/
   movie/                   MovieModule: public reads, admin writes; controller, service, dto/, entities/
   auditorium/              AuditoriumModule: Auditorium + Seat entities; public reads, admin writes
+  showtime/                ShowtimeModule: public date/id reads, admin writes; overlap exclusion, delete rules
   common/                  shared helpers, e.g. string-validation.ts (trim, NO_NUL) for DTOs
   pipes/                   ParseIdPipe (numeric ids within the Postgres integer range)
   decorators/              @Public(), @Roles(...), @IdParam(), @CurrentUser()
@@ -62,9 +65,16 @@ test/                      e2e tests + jest-e2e.json; utils/ holds shared test h
 ```
 
 - **Auth is global.** `JwtAuthGuard` and `RolesGuard` are registered as `APP_GUARD`, so every route requires a Bearer JWT unless marked `@Public()`. Restrict to admins with `@Roles(Role.ADMIN)`. Catalogue resources follow `MovieController`: `@Public()` on the `GET` routes and `@Roles(Role.ADMIN)` on every write.
-- **Auditoriums and seats:** `POST /auditorium` `{ name, rows ≤ 50, seatsPerRow ≤ 100 }` creates the auditorium and all its seats (1-based `row`, `number`) in one transaction. The layout is fixed after that: `UpdateAuditoriumDto` accepts only `name`, because showtimes and reservations reference individual seat ids. `capacity` is a serialized getter (`rows * seatsPerRow`). `GET /auditorium/:id` includes the ordered seats; the list doesn't. Deleting an auditorium cascades to its seats (Phase 3 will block this once showtimes exist).
+- **Auditoriums and seats:** `POST /auditorium` `{ name, rows ≤ 50, seatsPerRow ≤ 100 }` creates the auditorium and all its seats (1-based `row`, `number`) in one transaction. The layout is fixed after that: `UpdateAuditoriumDto` accepts only `name`, because showtimes and reservations reference individual seat ids. `capacity` is a serialized getter (`rows * seatsPerRow`). `GET /auditorium/:id` includes the ordered seats; the list doesn't. Deleting an auditorium cascades to its seats; any showtime (past or future) blocks the delete with 409.
 - **User access:** `GET /user` is admin-only. `GET /user/:id` is for admins or the account owner (`UserService.findOneAsRequester`, 403 before any lookup). `GET /user/me` returns the caller. Read the caller with `@CurrentUser() user: AuthUser`.
-- **Rate limiting** is opt-in per route. `ThrottlerModule.forRoot` is registered in `app.module.ts`, but `ThrottlerGuard` is not an `APP_GUARD`. A route opts in with `@UseGuards(ThrottlerGuard)` + `@Throttle(...)`. Today that is `GET /movie` (100 per 60 s) and `POST /auth/login` (10 per 60 s, with `ThrottlerGuard` listed before `LocalAuthGuard` so a blocked attempt never reaches bcrypt), per client IP. Counts are in-memory per app instance and keyed on `req.ip`, so behind a proxy `trust proxy` must be set. In controller unit tests, stub the guard with `overrideGuard(ThrottlerGuard)`. In e2e suites, `resetThrottle(app)` from `test/utils/reset-throttle.ts` empties the counters.
+- **Showtimes:** a showtime links a movie and an auditorium from `startsAt` to `endsAt`.
+  - `endsAt` is computed: `startsAt` + the movie's `durationMinutes` + `CLEANUP_BUFFER_MIN`. It is fixed at create/reschedule, so a later change to the movie's duration doesn't move existing showtimes.
+  - Overlaps are rejected by a `btree_gist` exclusion constraint on (`auditoriumId`, `tstzrange(startsAt, endsAt)`). Ranges are `[)`, so back-to-back slots are fine. Don't add an app-level overlap check: the constraint is atomic, a check-then-insert isn't.
+  - `price` is `numeric(10,2)` and stays a decimal string end to end.
+  - `startsAt` must carry an explicit offset and be in the future. A showtime that has started (`startsAt <= now`) can't be changed or deleted (409), because it is history for reports.
+  - `GET /showtime?date=YYYY-MM-DD[&movieId=n]` (public, 100 per 60 s) computes the day bounds in SQL with `AT TIME ZONE` in `APP_TIMEZONE`. It returns `[{ movie, showtimes }]`, with each showtime's auditorium trimmed to `{ id, name }`. Abbreviations like `CET` are rejected at startup, because Postgres reads them as fixed offsets.
+  - **Delete rules:** both FKs are `ON DELETE RESTRICT`. `MovieService.remove` deletes the movie's future showtimes and the movie in one transaction (through `manager.delete(Showtime, …)`, so MovieModule doesn't depend on ShowtimeModule). A showtime that has started blocks it with 409.
+- **Rate limiting** is opt-in per route. `ThrottlerModule.forRoot` is registered in `app.module.ts`, but `ThrottlerGuard` is not an `APP_GUARD`. A route opts in with `@UseGuards(ThrottlerGuard)` + `@Throttle(...)`. Today that is `GET /movie` and `GET /showtime` (100 per 60 s each) and `POST /auth/login` (10 per 60 s, with `ThrottlerGuard` listed before `LocalAuthGuard` so a blocked attempt never reaches bcrypt), per client IP. Counts are in-memory per app instance and keyed on `req.ip`, so behind a proxy `trust proxy` must be set. In controller unit tests, stub the guard with `overrideGuard(ThrottlerGuard)`. In e2e suites, `resetThrottle(app)` from `test/utils/reset-throttle.ts` empties the counters.
 - **Validation is global and strict.** `APP_PIPE` applies `validationPipeOptions`, so request bodies must match their DTO's class-validator rules and unknown fields get a 400. Register with `RegisterDto` (no `isAdmin`); `signUp` also forces `isAdmin: false`. Login (passport-local) runs before pipes, so `AuthService.validateUser` type-checks its own inputs and rejects NUL bytes. Names reject NUL bytes too, because Postgres text columns can't store U+0000.
 - **Params:** with `transform: true`, the global pipe coerces `@Param`/`@Query` values typed `number` with `+value`, so `0x10` becomes 16 before any param pipe sees it. Use `@IdParam()` from `src/decorators/id-param.decorator.ts` for `:id`. It is a custom decorator, so the global pipe skips it and `ParseIdPipe` receives the raw string: decimal digits only, in the range 1–2147483647.
 - **Passwords** are hashed only in `UserService` (`create`, `update`, and the public `hashPassword`). Never hash elsewhere, and never store a plaintext password.
@@ -98,7 +108,7 @@ test/                      e2e tests + jest-e2e.json; utils/ holds shared test h
 - **Controllers stay thin:** delegate to services; no business logic or repository access in controllers.
 - **Errors:**
   - Throw Nest HTTP exceptions from services, e.g. `NotFoundException` with messages like `User with ID ${id} not found`.
-  - Map DB errors by SQLSTATE code, not message text: `23505` → `ConflictException` (for tables with a unique column; `movie` has none, so there it is a 500). Anything else gets a generic `InternalServerErrorException` (`Failed to <action> user`) with no DB text (see `UserService.toHttpError`).
+  - Map DB errors by SQLSTATE code, not message text: `23505` → `ConflictException` (for tables with a unique column; `movie` has none, so there it is a 500). `23P01` (exclusion violation) → 409 overlap. `23503` (FK) → 404 on showtime writes, chosen by constraint name, and 409 on movie/auditorium delete. `23514` (CHECK) → 409. Anything else gets a generic `InternalServerErrorException` (`Failed to <action> user`) with no DB text (see `UserService.toHttpError`).
   - Duplicates that a unique index can't catch (e.g. `movie`'s title + `text` description + release date): check inside a `READ COMMITTED` transaction under `pg_advisory_xact_lock(hashtext($1))` keyed on the natural key, then throw `ConflictException` (see `MovieService.create`). A plain check-then-insert lets two concurrent requests both through, and a stricter isolation level would hide the row committed while waiting on the lock.
   - Do not throw bare `Error` in request paths; it becomes a 500 with no useful message. Startup config validation is the one exception.
 - **Logging:**
@@ -125,7 +135,7 @@ test/                      e2e tests + jest-e2e.json; utils/ holds shared test h
 ## Git
 
 - Conventional Commits: `<type>(<scope>): <subject>`. Types: feat, fix, chore, docs, refactor, test.
-- Branch names: `feature/JIRA-123-short-description`.
+- Branch names: `feature/short-description`.
 - PRs must include: Summary, Test Plan, linked issue.
 
 ## IMPORTANT
