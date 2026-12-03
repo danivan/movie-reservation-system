@@ -7,6 +7,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { buildTypeOrmOptions } from './database/typeorm-options';
 import { MovieModule } from './movie/movie.module';
 import { AuditoriumModule } from './auditorium/auditorium.module';
+import { ShowtimeModule } from './showtime/showtime.module';
 import { AuthModule } from './auth/auth.module';
 import { APP_GUARD, APP_PIPE } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -28,6 +29,7 @@ import { validationPipeOptions } from './validation-pipe.options';
     UserModule,
     MovieModule,
     AuditoriumModule,
+    ShowtimeModule,
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,

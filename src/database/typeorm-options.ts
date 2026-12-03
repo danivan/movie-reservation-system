@@ -3,16 +3,22 @@ import { User } from '../user/entities/user.entity';
 import { Movie } from '../movie/entities/movie.entity';
 import { Auditorium } from '../auditorium/entities/auditorium.entity';
 import { Seat } from '../auditorium/entities/seat.entity';
+import { Showtime } from '../showtime/entities/showtime.entity';
 import { Baseline1796283363136 } from './migrations/1796283363136-Baseline';
 import { AuditoriumSeat1796287418155 } from './migrations/1796287418155-AuditoriumSeat';
+import { Showtime1796290186517 } from './migrations/1796290186517-Showtime';
 
 // Register every entity here AND in its feature module's forFeature().
-export const ENTITIES = [User, Movie, Auditorium, Seat];
+export const ENTITIES = [User, Movie, Auditorium, Seat, Showtime];
 
 // Register every migration here after generating it (see CLAUDE.md), in
 // timestamp order. Explicit imports instead of a glob, so ts-jest, ts-node
 // and dist all load the same list.
-export const MIGRATIONS = [Baseline1796283363136, AuditoriumSeat1796287418155];
+export const MIGRATIONS = [
+  Baseline1796283363136,
+  AuditoriumSeat1796287418155,
+  Showtime1796290186517,
+];
 
 // Shared by the Nest app (via ConfigService) and the TypeORM CLI data source
 // (via process.env), so the two can't drift.
