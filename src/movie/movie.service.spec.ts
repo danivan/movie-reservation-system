@@ -663,7 +663,7 @@ describe('MovieService', () => {
 
   describe('remove', () => {
     const PAST_SHOWTIMES_MESSAGE =
-      'Movie has showtimes that have started and cannot be deleted';
+      'Movie has showtimes with reservations or that have started and cannot be deleted';
 
     // Showtime deletes go through manager.delete(Showtime, criteria).
     const showtimeDeletes = () =>
@@ -769,6 +769,36 @@ describe('MovieService', () => {
         message: PAST_SHOWTIMES_MESSAGE,
       });
       logging.expectNoLogging();
+    });
+
+    it(`should map a reserved future showtime (23503 on the showtime delete) to 409 '${PAST_SHOWTIMES_MESSAGE}' without deleting the movie or logging`, async () => {
+      mockTxManager.delete.mockImplementation(async (entity: unknown) => {
+        if (entity === Showtime) {
+          throw queryFailed('23503', 'violates foreign key constraint');
+        }
+        return { affected: 1 };
+      });
+
+      const result = service.remove(2);
+
+      await expect(result).rejects.toBeInstanceOf(ConflictException);
+      await expect(result).rejects.toMatchObject({
+        message: PAST_SHOWTIMES_MESSAGE,
+      });
+      expect(movieDeletes()).toEqual([]);
+      logging.expectNoLogging();
+    });
+
+    it('should not echo the movie or DB text in the 409 body', async () => {
+      failMovieDelete(queryFailed('23503', 'violates foreign key constraint'));
+
+      const err: unknown = await service.remove(2).catch((e: unknown) => e);
+
+      expect((err as ConflictException).getResponse()).toEqual({
+        statusCode: 409,
+        message: PAST_SHOWTIMES_MESSAGE,
+        error: 'Conflict',
+      });
     });
 
     it('should log nothing on a successful remove', async () => {

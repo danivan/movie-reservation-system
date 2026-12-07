@@ -124,7 +124,8 @@ export class MovieService {
   // duplicates are caught in create() as a ConflictException, which passes
   // through here unchanged. A 23503 on remove means showtimes still
   // reference the movie: ones that have started (past or running), or one
-  // inserted concurrently after remove's cleanup.
+  // inserted concurrently after remove's cleanup; or a future showtime has
+  // reservations, which block deleting it.
   private toHttpError(
     error: unknown,
     action: 'create' | 'read' | 'update' | 'remove',
@@ -138,7 +139,7 @@ export class MovieService {
       (error.driverError as { code?: string } | undefined)?.code === '23503'
     ) {
       return new ConflictException(
-        'Movie has showtimes that have started and cannot be deleted',
+        'Movie has showtimes with reservations or that have started and cannot be deleted',
       );
     }
 

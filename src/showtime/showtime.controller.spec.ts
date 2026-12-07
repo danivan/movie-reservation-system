@@ -1,9 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ClassSerializerInterceptor } from '@nestjs/common';
+import { ClassSerializerInterceptor, RequestMethod } from '@nestjs/common';
 import {
   CUSTOM_ROUTE_ARGS_METADATA,
   GUARDS_METADATA,
   INTERCEPTORS_METADATA,
+  METHOD_METADATA,
   PATH_METADATA,
   ROUTE_ARGS_METADATA,
 } from '@nestjs/common/constants';
@@ -36,10 +37,11 @@ describe('ShowtimeController', () => {
     findOne: jest.fn(),
     update: jest.fn(),
     remove: jest.fn(),
+    findSeats: jest.fn(),
   };
 
   const WRITE_METHODS = ['create', 'update', 'remove'] as const;
-  const READ_METHODS = ['findAll', 'findOne'] as const;
+  const READ_METHODS = ['findAll', 'findOne', 'findSeats'] as const;
 
   const idRouteArg = (method: string): [string, RouteArg] | undefined => {
     const args: Record<string, RouteArg> =
@@ -110,19 +112,21 @@ describe('ShowtimeController', () => {
   });
 
   describe('throttle', () => {
-    it('should guard findAll with ThrottlerGuard', () => {
-      expect(guardsOf(ShowtimeController.prototype.findAll)).toEqual([
+    const THROTTLED = ['findAll', 'findSeats'] as const;
+
+    it.each(THROTTLED)('should guard %s with ThrottlerGuard', (m) => {
+      expect(guardsOf(ShowtimeController.prototype[m])).toEqual([
         ThrottlerGuard,
       ]);
     });
 
-    it('should limit findAll to 100 requests per 60000 ms', () => {
-      const findAll = ShowtimeController.prototype.findAll;
+    it.each(THROTTLED)('should limit %s to 100 requests per 60000 ms', (m) => {
+      const handler = ShowtimeController.prototype[m];
 
-      expect(Reflect.getMetadata(`${THROTTLER_LIMIT}default`, findAll)).toBe(
+      expect(Reflect.getMetadata(`${THROTTLER_LIMIT}default`, handler)).toBe(
         100,
       );
-      expect(Reflect.getMetadata(`${THROTTLER_TTL}default`, findAll)).toBe(
+      expect(Reflect.getMetadata(`${THROTTLER_TTL}default`, handler)).toBe(
         60000,
       );
     });
@@ -141,7 +145,7 @@ describe('ShowtimeController', () => {
   });
 
   describe('id param', () => {
-    const ID_METHODS = ['findOne', 'update', 'remove'];
+    const ID_METHODS = ['findOne', 'update', 'remove', 'findSeats'];
 
     it.each(ID_METHODS)(
       'should parse the id of %s with @IdParam (ParseIdPipe on the raw string)',
@@ -214,6 +218,23 @@ describe('ShowtimeController', () => {
         updated,
       );
       expect(mockService.update).toHaveBeenCalledWith(4, { price: '15.00' });
+    });
+
+    it('should route findSeats as GET :id/seats', () => {
+      const findSeats = ShowtimeController.prototype.findSeats;
+
+      expect(Reflect.getMetadata(METHOD_METADATA, findSeats)).toBe(
+        RequestMethod.GET,
+      );
+      expect(Reflect.getMetadata(PATH_METADATA, findSeats)).toBe(':id/seats');
+    });
+
+    it('should pass the id to findSeats and return the seat map', async () => {
+      const seats = [{ id: 1, row: 1, number: 1, available: true }];
+      mockService.findSeats.mockResolvedValue(seats);
+
+      await expect(controller.findSeats(4)).resolves.toBe(seats);
+      expect(mockService.findSeats).toHaveBeenCalledWith(4);
     });
 
     it('should pass the id to remove', async () => {

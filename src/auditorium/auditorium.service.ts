@@ -177,7 +177,7 @@ export class AuditoriumService {
     }
     if (code === '23503' && action === 'remove') {
       return new ConflictException(
-        'Auditorium has showtimes and cannot be deleted',
+        'Auditorium has showtimes or reservations and cannot be deleted',
       );
     }
 

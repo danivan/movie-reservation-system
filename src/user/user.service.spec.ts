@@ -15,6 +15,7 @@ import { ADMIN_LOCK_KEY, UserService } from './user.service';
 import { User } from './entities/user.entity';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { spyOnAllLogging } from '../../test/utils/spy-on-logging';
 
 jest.mock('bcrypt');
 
@@ -831,6 +832,50 @@ describe('UserService', () => {
       mockTxRepository.findOneBy.mockResolvedValue(null);
 
       await expect(service.remove(99)).rejects.toThrow(NotFoundException);
+      expect(mockTxRepository.delete).not.toHaveBeenCalled();
+    });
+
+    it("should map a user with reservations (23503) to 409 'User has reservations and cannot be deleted' without logging", async () => {
+      const logging = spyOnAllLogging();
+      mockTxRepository.delete.mockRejectedValue(
+        queryFailed('23503', 'violates foreign key constraint'),
+      );
+
+      const result = service.remove(2);
+
+      await expect(result).rejects.toBeInstanceOf(ConflictException);
+      await expect(result).rejects.toMatchObject({
+        message: 'User has reservations and cannot be deleted',
+      });
+      logging.expectNoLogging();
+    });
+
+    it('should not echo the email, hash or DB text in the 23503 409 body', async () => {
+      mockTxRepository.delete.mockRejectedValue(
+        queryFailed('23503', 'violates foreign key constraint'),
+      );
+
+      const err: unknown = await service.remove(2).catch((e: unknown) => e);
+
+      expect((err as ConflictException).getResponse()).toEqual({
+        statusCode: 409,
+        message: 'User has reservations and cannot be deleted',
+        error: 'Conflict',
+      });
+    });
+
+    it('should still check the last admin before deleting an admin with reservations', async () => {
+      mockTxRepository.findOneBy.mockResolvedValue(
+        makeUser({ id: 2, isAdmin: true }),
+      );
+      mockTxRepository.countBy.mockResolvedValue(1);
+      mockTxRepository.delete.mockRejectedValue(
+        queryFailed('23503', 'violates foreign key constraint'),
+      );
+
+      await expect(service.remove(2)).rejects.toMatchObject({
+        message: 'Cannot delete the last admin',
+      });
       expect(mockTxRepository.delete).not.toHaveBeenCalled();
     });
 
