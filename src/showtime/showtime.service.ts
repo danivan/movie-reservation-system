@@ -12,6 +12,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
 import { Movie } from 'src/movie/entities/movie.entity';
 import { Auditorium } from 'src/auditorium/entities/auditorium.entity';
+import { Seat } from 'src/auditorium/entities/seat.entity';
+import { Reservation } from 'src/reservation/entities/reservation.entity';
+import { ReservationSeat } from 'src/reservation/entities/reservation-seat.entity';
 import {
   CreateShowtimeDto,
   MAX_PG_INTEGER,
@@ -43,6 +46,14 @@ export type ShowtimeListItem = Omit<Showtime, 'movie' | 'auditorium'> & {
 export interface ShowtimesByMovie {
   movie: Movie;
   showtimes: ShowtimeListItem[];
+}
+
+// A seat of the showtime's auditorium and whether it can still be booked.
+export interface SeatAvailability {
+  id: number;
+  row: number;
+  number: number;
+  available: boolean;
 }
 
 const DEFAULT_TIMEZONE = 'UTC';
@@ -288,53 +299,127 @@ export class ShowtimeService {
     const newStartsAt =
       dto.startsAt === undefined ? undefined : parseStartsAt(dto.startsAt);
 
-    const showtime = await this.findExisting(id);
-    this.assertNotStarted(showtime);
-    if (newStartsAt !== undefined) {
-      assertFuture(newStartsAt);
-    }
+    // One transaction that first locks the showtime FOR UPDATE. That
+    // conflicts with a booking's FOR SHARE, so a booking either commits
+    // before the reservation check below or waits for this change. READ
+    // COMMITTED is pinned: after waiting on the lock, the check must see a
+    // booking committed meanwhile. Under REPEATABLE READ the locked row
+    // would fail with 40001 (a 500) instead.
+    let refs: { movieId: number; auditoriumId: number } | undefined;
+    try {
+      await this.showtimeRepository.manager.transaction(
+        'READ COMMITTED',
+        async (manager) => {
+          const showtimes = manager.getRepository(Showtime);
+          const movies = manager.getRepository(Movie);
+          const auditoriums = manager.getRepository(Auditorium);
+          const reservations = manager.getRepository(Reservation);
 
-    const targetMovieId = movieId ?? showtime.movieId;
-    const targetAuditoriumId = auditoriumId ?? showtime.auditoriumId;
-    const startsAt = newStartsAt ?? showtime.startsAt;
-    const movieChanged = targetMovieId !== showtime.movieId;
-    const auditoriumChanged = targetAuditoriumId !== showtime.auditoriumId;
-    const startsAtChanged = startsAt.getTime() !== showtime.startsAt.getTime();
+          const showtime = await showtimes.findOne({
+            where: { id },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!showtime) {
+            throw new NotFoundException(`Showtime with ID ${id} not found`);
+          }
+          this.assertNotStarted(showtime);
+          if (newStartsAt !== undefined) {
+            assertFuture(newStartsAt);
+          }
 
-    const changes: ShowtimeChanges = {};
-    if (movieChanged || startsAtChanged) {
-      // The movie is re-validated only when it changes; otherwise it's
-      // loaded just for its duration.
-      const movie = await this.findMovie(targetMovieId);
-      if (movieChanged) {
-        changes.movieId = targetMovieId;
-      }
-      if (startsAtChanged) {
-        changes.startsAt = startsAt;
-      }
-      changes.endsAt = this.computeEndsAt(startsAt, movie);
-    }
-    if (auditoriumChanged) {
-      await this.assertAuditoriumExists(targetAuditoriumId);
-      changes.auditoriumId = targetAuditoriumId;
-    }
-    if (price !== undefined) {
-      changes.price = price;
-    }
+          const targetMovieId = movieId ?? showtime.movieId;
+          const targetAuditoriumId = auditoriumId ?? showtime.auditoriumId;
+          const startsAt = newStartsAt ?? showtime.startsAt;
+          const movieChanged = targetMovieId !== showtime.movieId;
+          const auditoriumChanged =
+            targetAuditoriumId !== showtime.auditoriumId;
+          const startsAtChanged =
+            startsAt.getTime() !== showtime.startsAt.getTime();
 
-    // Nothing differs from the stored row (e.g. the same values resent).
-    if (Object.keys(changes).length > 0) {
-      try {
-        await this.showtimeRepository.update(id, changes);
-      } catch (error) {
-        throw this.toHttpError(error, 'update', {
-          movieId: targetMovieId,
-          auditoriumId: targetAuditoriumId,
-        });
-      }
+          // Reservations, active or cancelled, are for this movie, room and
+          // time: moving the showtime would rewrite that history (and leave
+          // its seat rows pointing at another auditorium). A price-only
+          // change is fine: each reserved seat keeps its booked price.
+          if (movieChanged || auditoriumChanged || startsAtChanged) {
+            if (await reservations.existsBy({ showtimeId: id })) {
+              throw new ConflictException('Showtime has reservations');
+            }
+          }
+
+          const changes: ShowtimeChanges = {};
+          if (movieChanged || startsAtChanged) {
+            // The movie is re-validated only when it changes; otherwise
+            // it's loaded just for its duration.
+            const movie = await this.findMovie(targetMovieId, movies);
+            if (movieChanged) {
+              changes.movieId = targetMovieId;
+            }
+            if (startsAtChanged) {
+              changes.startsAt = startsAt;
+            }
+            changes.endsAt = this.computeEndsAt(startsAt, movie);
+          }
+          if (auditoriumChanged) {
+            await this.assertAuditoriumExists(targetAuditoriumId, auditoriums);
+            changes.auditoriumId = targetAuditoriumId;
+          }
+          if (price !== undefined) {
+            changes.price = price;
+          }
+
+          // Nothing differs from the stored row (e.g. the same values
+          // resent).
+          if (Object.keys(changes).length > 0) {
+            refs = { movieId: targetMovieId, auditoriumId: targetAuditoriumId };
+            await showtimes.update(id, changes);
+          }
+        },
+      );
+    } catch (error) {
+      throw this.toHttpError(error, 'update', refs);
     }
 
     return this.findOne(id);
+  }
+
+  // Every seat of the showtime's auditorium, ordered by row then number. A
+  // seat is available when no active reservation_seat row exists for it and
+  // this showtime (LEFT JOIN). ReservationSeat is read through the manager,
+  // so ShowtimeModule doesn't depend on ReservationModule.
+  async findSeats(id: number): Promise<SeatAvailability[]> {
+    const showtime = await this.findExisting(id);
+
+    let rows: SeatAvailability[];
+    try {
+      rows = await this.showtimeRepository.manager
+        .createQueryBuilder(Seat, 'seat')
+        .leftJoin(
+          ReservationSeat,
+          'reservationSeat',
+          'reservationSeat.seatId = seat.id AND reservationSeat.showtimeId = :showtimeId AND reservationSeat.active',
+          { showtimeId: id },
+        )
+        .select('seat.id', 'id')
+        .addSelect('seat.row', 'row')
+        .addSelect('seat.number', 'number')
+        .addSelect('reservationSeat.id IS NULL', 'available')
+        .where('seat.auditoriumId = :auditoriumId', {
+          auditoriumId: showtime.auditoriumId,
+        })
+        .orderBy('seat.row', 'ASC')
+        .addOrderBy('seat.number', 'ASC')
+        .getRawMany<SeatAvailability>();
+    } catch (error) {
+      throw this.toHttpError(error, 'read');
+    }
+
+    // Allow-list of the raw columns.
+    return rows.map((seat) => ({
+      id: seat.id,
+      row: seat.row,
+      number: seat.number,
+      available: seat.available === true,
+    }));
   }
 
   // Past (and running) showtimes are kept as history for reports.
@@ -407,10 +492,14 @@ export class ShowtimeService {
     return showtime;
   }
 
-  private async findMovie(id: number): Promise<Movie> {
+  // `movies` is the transaction's repository when called from update().
+  private async findMovie(
+    id: number,
+    movies: Repository<Movie> = this.movieRepository,
+  ): Promise<Movie> {
     let movie: Movie | null;
     try {
-      movie = await this.movieRepository.findOneBy({ id });
+      movie = await movies.findOneBy({ id });
     } catch (error) {
       throw this.toHttpError(error, 'read');
     }
@@ -420,11 +509,15 @@ export class ShowtimeService {
     return movie;
   }
 
-  // Existence check without loading the seats.
-  private async assertAuditoriumExists(id: number): Promise<void> {
+  // Existence check without loading the seats. `auditoriums` is the
+  // transaction's repository when called from update().
+  private async assertAuditoriumExists(
+    id: number,
+    auditoriums: Repository<Auditorium> = this.auditoriumRepository,
+  ): Promise<void> {
     let exists: boolean;
     try {
-      exists = await this.auditoriumRepository.existsBy({ id });
+      exists = await auditoriums.existsBy({ id });
     } catch (error) {
       throw this.toHttpError(error, 'read');
     }
@@ -436,6 +529,8 @@ export class ShowtimeService {
   // Maps a DB failure to an HTTP error. Logs only the error's name, message
   // and stack, never TypeORM's query or parameters.
   // - 23P01 (exclusion violation): the auditorium is taken at that time.
+  // - 23503 on remove: reservations (active or cancelled) reference the
+  //   showtime (ON DELETE RESTRICT).
   // - 23503 (FK violation on write): the movie or auditorium was deleted
   //   after it was checked; the constraint name says which.
   // - 23514 (check violation): endsAt <= startsAt, e.g. the movie's duration
@@ -456,6 +551,11 @@ export class ShowtimeService {
     }
     if (driverError?.code === '23514') {
       return new ConflictException('Showtime must end after it starts');
+    }
+    if (driverError?.code === '23503' && action === 'remove') {
+      return new ConflictException(
+        'Showtime has reservations and cannot be deleted',
+      );
     }
     if (driverError?.code === '23503' && refs) {
       const { constraint } = driverError;

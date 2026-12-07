@@ -8,6 +8,9 @@ import { Showtime1796290186517 } from './migrations/1796290186517-Showtime';
 import { Auditorium } from '../auditorium/entities/auditorium.entity';
 import { Seat } from '../auditorium/entities/seat.entity';
 import { Showtime } from '../showtime/entities/showtime.entity';
+import { Reservation1796615108319 } from './migrations/1796615108319-Reservation';
+import { Reservation } from '../reservation/entities/reservation.entity';
+import { ReservationSeat } from '../reservation/entities/reservation-seat.entity';
 
 describe('buildTypeOrmOptions', () => {
   const build = (env: Record<string, string>) =>
@@ -49,7 +52,15 @@ describe('buildTypeOrmOptions', () => {
 
   it('should register every entity', () => {
     expect(ENTITIES).toEqual(
-      expect.arrayContaining([User, Movie, Auditorium, Seat, Showtime]),
+      expect.arrayContaining([
+        User,
+        Movie,
+        Auditorium,
+        Seat,
+        Showtime,
+        Reservation,
+        ReservationSeat,
+      ]),
     );
     expect(build(ENV).entities).toBe(ENTITIES);
   });
@@ -60,6 +71,7 @@ describe('buildTypeOrmOptions', () => {
       Baseline1796283363136,
       AuditoriumSeat1796287418155,
       Showtime1796290186517,
+      Reservation1796615108319,
     ]);
     expect(build(ENV).migrations).toBe(MIGRATIONS);
   });

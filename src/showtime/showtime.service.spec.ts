@@ -10,7 +10,10 @@ import { ConfigService } from '@nestjs/config';
 import { QueryFailedError } from 'typeorm';
 import { Movie } from 'src/movie/entities/movie.entity';
 import { Auditorium } from 'src/auditorium/entities/auditorium.entity';
-import { Genre } from 'src/types';
+import { Seat } from 'src/auditorium/entities/seat.entity';
+import { Reservation } from 'src/reservation/entities/reservation.entity';
+import { ReservationSeat } from 'src/reservation/entities/reservation-seat.entity';
+import { Genre, ReservationStatus } from 'src/types';
 import { spyOnAllLogging } from '../../test/utils/spy-on-logging';
 import { ShowtimeService } from './showtime.service';
 import { Showtime } from './entities/showtime.entity';
@@ -84,6 +87,8 @@ const makeShowtime = (overrides: Partial<Showtime> = {}): Showtime =>
     ...overrides,
   });
 
+type AsyncFn = (...args: any[]) => Promise<unknown>;
+
 describe('ShowtimeService', () => {
   let service: ShowtimeService;
   let logging: ReturnType<typeof spyOnAllLogging>;
@@ -110,6 +115,59 @@ describe('ShowtimeService', () => {
     exists: jest.fn(),
   };
   const mockConfigService = { get: jest.fn() };
+  // The injected repositories' manager. getRepository is left unstubbed, so
+  // a read or write that bypasses the transaction's own manager fails.
+  const mockManager = {
+    transaction: jest.fn(),
+    createQueryBuilder: jest.fn(),
+    getRepository: jest.fn(),
+  };
+  for (const repo of [
+    mockShowtimeRepository,
+    mockMovieRepository,
+    mockAuditoriumRepository,
+  ]) {
+    Object.assign(repo, { manager: mockManager });
+  }
+
+  // The manager handed to the transaction callback and its repositories.
+  // They share the backing store (stored, movieTable, AUDITORIUMS,
+  // reservationRows) with the injected mocks, but are separate objects, so
+  // a test can tell which one a lock or write went through. They only work
+  // while their transaction is open.
+  const txShowtimes = {
+    findOne: jest.fn(),
+    findOneBy: jest.fn(),
+    update: jest.fn(),
+    save: jest.fn(),
+  };
+  const txMovies = {
+    findOne: jest.fn(),
+    findOneBy: jest.fn(),
+    existsBy: jest.fn(),
+    exists: jest.fn(),
+  };
+  const txAuditoriums = {
+    findOne: jest.fn(),
+    findOneBy: jest.fn(),
+    existsBy: jest.fn(),
+    exists: jest.fn(),
+  };
+  const txReservations = {
+    exists: jest.fn(),
+    existsBy: jest.fn(),
+    count: jest.fn(),
+    countBy: jest.fn(),
+  };
+  const txManager = { getRepository: jest.fn() };
+
+  // Reservations "in the DB", active or cancelled.
+  let reservationRows: { showtimeId: number; status: ReservationStatus }[];
+  // Open transactions.
+  let txDepth: number;
+
+  // Movies "in the DB"; stubMovie adds or replaces one.
+  let movieTable: Map<number, Movie>;
 
   // Config values the mock returns; anything unset falls back to the default
   // passed to get(key, default), or undefined.
@@ -120,9 +178,10 @@ describe('ShowtimeService', () => {
   let stored: Map<number, Showtime>;
 
   // Query builder fake: every method records its call and returns the
-  // builder; getMany resolves the rows. Nothing about the chain is assumed.
+  // builder; getMany/getRawMany resolve the rows. Nothing about the chain is
+  // assumed.
   let qbCalls: { method: string; args: unknown[] }[];
-  let qbRows: Showtime[];
+  let qbRows: unknown[];
   let qbFailure: unknown;
   const makeQueryBuilder = (): unknown => {
     const fns: Record<string, jest.Mock> = {};
@@ -134,9 +193,17 @@ describe('ShowtimeService', () => {
         if (!target[prop]) {
           target[prop] = jest.fn((...args: unknown[]) => {
             qbCalls.push({ method: prop, args });
-            if (prop === 'getMany') {
+            const results: Record<string, () => unknown> = {
+              getMany: () => qbRows,
+              getRawMany: () => qbRows,
+              getOne: () => qbRows[0] ?? null,
+              getRawOne: () => qbRows[0],
+              getCount: () => qbRows.length,
+              getExists: () => qbRows.length > 0,
+            };
+            if (results[prop]) {
               return qbFailure === undefined
-                ? Promise.resolve(qbRows)
+                ? Promise.resolve(results[prop]())
                 : Promise.reject(qbFailure);
             }
             return proxy;
@@ -182,6 +249,12 @@ describe('ShowtimeService', () => {
       ),
     ) as Record<string, unknown>;
 
+  // where/andWhere conditions, whitespace collapsed.
+  const whereFragments = () =>
+    qbCalls
+      .filter(({ method }) => method === 'where' || method === 'andWhere')
+      .map(({ args }) => String(args[0]).replace(/\s+/g, ' '));
+
   // Relation names from findOne's `relations`, as an array or an object.
   const relationNames = (relations: unknown): string[] =>
     Array.isArray(relations)
@@ -196,10 +269,9 @@ describe('ShowtimeService', () => {
     return `${whole}.${fraction.padEnd(2, '0')}`;
   };
 
-  // Makes every movie lookup return this movie.
+  // Puts this movie in the DB under its id.
   const stubMovie = (movie: Movie) => {
-    mockMovieRepository.findOne.mockResolvedValue(movie);
-    mockMovieRepository.findOneBy.mockResolvedValue(movie);
+    movieTable.set(movie.id, movie);
   };
 
   const INVALID_DURATIONS: unknown[] = [0, -5, 90.5, NaN, '120'];
@@ -223,6 +295,26 @@ describe('ShowtimeService', () => {
     }
   };
 
+  // A tx-scoped repository method fails when used outside its transaction.
+  const inTx =
+    (fn: AsyncFn): AsyncFn =>
+    async (...args) => {
+      if (txDepth === 0) {
+        throw new Error('Transaction repository used outside its transaction');
+      }
+      return fn(...args);
+    };
+
+  const stubRepo = (
+    repo: Record<string, jest.Mock>,
+    fns: Record<string, AsyncFn>,
+    { tx = false } = {},
+  ) => {
+    for (const [name, fn] of Object.entries(fns)) {
+      repo[name].mockImplementation(tx ? inTx(fn) : fn);
+    }
+  };
+
   // Values a caller that skips the pipe could send.
   const BAD_IDS: unknown[] = [0, 2147483648, 1.5, '1', null];
   const BAD_PRICES: unknown[] = [12.5, '1.234', null];
@@ -241,13 +333,34 @@ describe('ShowtimeService', () => {
       )
       .join('\n');
 
-  const allRepoFns = () => [
-    ...Object.values(mockShowtimeRepository),
-    ...Object.values(mockMovieRepository),
-    ...Object.values(mockAuditoriumRepository),
-  ];
+  const allRepoFns = () =>
+    [
+      mockShowtimeRepository,
+      mockMovieRepository,
+      mockAuditoriumRepository,
+      mockManager,
+      txShowtimes,
+      txMovies,
+      txAuditoriums,
+      txReservations,
+      txManager,
+    ]
+      .flatMap((repo) => Object.values(repo) as unknown[])
+      .filter((fn): fn is jest.Mock => jest.isMockFunction(fn));
   const expectNoDbWork = () => {
     for (const fn of allRepoFns()) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+  };
+
+  // Neither the transaction's nor the injected showtime repository wrote.
+  const expectNoShowtimeWrite = () => {
+    for (const fn of [
+      txShowtimes.update,
+      txShowtimes.save,
+      mockShowtimeRepository.update,
+      mockShowtimeRepository.save,
+    ]) {
       expect(fn).not.toHaveBeenCalled();
     }
   };
@@ -255,8 +368,9 @@ describe('ShowtimeService', () => {
   const savedShowtime = () =>
     mockShowtimeRepository.save.mock.calls[0]?.[0] as
       Record<string, unknown> | undefined;
+  // The patch written through the transaction's showtime repository.
   const updatePatch = () =>
-    mockShowtimeRepository.update.mock.calls[0]?.[1] as
+    txShowtimes.update.mock.calls[0]?.[1] as
       Record<string, unknown> | undefined;
   const deletedIds = () =>
     mockShowtimeRepository.delete.mock.calls.map(([c]) => idOf(c));
@@ -321,18 +435,27 @@ describe('ShowtimeService', () => {
       <T>(table: Map<number, T>) =>
       async (arg: unknown) =>
         table.get(idOf(arg) as number) ?? null;
-    const exists =
+    const has =
       <T>(table: Map<number, T>) =>
       async (arg: unknown) =>
         table.has(idOf(arg) as number);
-    mockMovieRepository.findOne.mockImplementation(lookup(MOVIES));
-    mockMovieRepository.findOneBy.mockImplementation(lookup(MOVIES));
-    mockMovieRepository.existsBy.mockImplementation(exists(MOVIES));
-    mockMovieRepository.exists.mockImplementation(exists(MOVIES));
-    mockAuditoriumRepository.findOne.mockImplementation(lookup(AUDITORIUMS));
-    mockAuditoriumRepository.findOneBy.mockImplementation(lookup(AUDITORIUMS));
-    mockAuditoriumRepository.existsBy.mockImplementation(exists(AUDITORIUMS));
-    mockAuditoriumRepository.exists.mockImplementation(exists(AUDITORIUMS));
+    movieTable = new Map(MOVIES);
+    const movieFns = {
+      findOne: lookup(movieTable),
+      findOneBy: lookup(movieTable),
+      existsBy: has(movieTable),
+      exists: has(movieTable),
+    };
+    const auditoriumFns = {
+      findOne: lookup(AUDITORIUMS),
+      findOneBy: lookup(AUDITORIUMS),
+      existsBy: has(AUDITORIUMS),
+      exists: has(AUDITORIUMS),
+    };
+    stubRepo(mockMovieRepository, movieFns);
+    stubRepo(txMovies, movieFns, { tx: true });
+    stubRepo(mockAuditoriumRepository, auditoriumFns);
+    stubRepo(txAuditoriums, auditoriumFns, { tx: true });
 
     stored = new Map([
       [10, makeShowtime()],
@@ -357,17 +480,24 @@ describe('ShowtimeService', () => {
       const found = stored.get(idOf(arg) as number);
       return found ? Object.assign(new Showtime(), found) : null;
     };
-    mockShowtimeRepository.findOne.mockImplementation(findStored);
-    mockShowtimeRepository.findOneBy.mockImplementation(findStored);
-    mockShowtimeRepository.update.mockImplementation(
-      async (criteria: unknown, patch: Partial<Showtime>) => {
-        const id = idOf(criteria) as number;
-        const found = stored.get(id);
-        if (found) {
-          stored.set(id, Object.assign(new Showtime(), found, patch));
-        }
-        return { affected: found ? 1 : 0 };
-      },
+    const updateStored = async (criteria: unknown, patch: object) => {
+      const id = idOf(criteria) as number;
+      const found = stored.get(id);
+      if (found) {
+        stored.set(id, Object.assign(new Showtime(), found, patch));
+      }
+      return { affected: found ? 1 : 0 };
+    };
+    // Reads only on the injected repository: update() must write through
+    // the transaction's repository.
+    stubRepo(mockShowtimeRepository, {
+      findOne: findStored,
+      findOneBy: findStored,
+    });
+    stubRepo(
+      txShowtimes,
+      { findOne: findStored, findOneBy: findStored, update: updateStored },
+      { tx: true },
     );
     mockShowtimeRepository.delete.mockResolvedValue({ affected: 1 });
     mockShowtimeRepository.create.mockImplementation((data) =>
@@ -394,6 +524,61 @@ describe('ShowtimeService', () => {
     mockShowtimeRepository.createQueryBuilder.mockImplementation(() =>
       makeQueryBuilder(),
     );
+    mockManager.createQueryBuilder.mockImplementation(() => makeQueryBuilder());
+
+    // Answers only { showtimeId: <number> }; any other filter throws, so a
+    // guard that isn't scoped to exactly one showtime fails closed.
+    reservationRows = [];
+    const countReservations = (where: unknown): number => {
+      const w = where as Record<string, unknown> | undefined;
+      if (
+        !w ||
+        Object.keys(w).length !== 1 ||
+        typeof w.showtimeId !== 'number'
+      ) {
+        throw new Error(
+          `Unsupported reservation filter ${JSON.stringify(where)}`,
+        );
+      }
+      const id = w.showtimeId;
+      return reservationRows.filter((r) => r.showtimeId === id).length;
+    };
+    stubRepo(
+      txReservations,
+      {
+        existsBy: async (w: unknown) => countReservations(w) > 0,
+        exists: async (o?: { where?: unknown }) =>
+          countReservations(o?.where) > 0,
+        countBy: async (w: unknown) => countReservations(w),
+        count: async (o?: { where?: unknown }) => countReservations(o?.where),
+      },
+      { tx: true },
+    );
+
+    const txRepos = new Map<unknown, unknown>([
+      [Showtime, txShowtimes],
+      [Movie, txMovies],
+      [Auditorium, txAuditoriums],
+      [Reservation, txReservations],
+    ]);
+    txManager.getRepository.mockImplementation((entity: { name?: string }) => {
+      const repo = txRepos.get(entity);
+      if (!repo) {
+        throw new Error(`No transaction repository for ${entity?.name}`);
+      }
+      return repo;
+    });
+    // transaction(work) or transaction(isolationLevel, work).
+    txDepth = 0;
+    mockManager.transaction.mockImplementation(async (...args: unknown[]) => {
+      const work = args[args.length - 1] as (m: unknown) => unknown;
+      txDepth += 1;
+      try {
+        return await work(txManager);
+      } finally {
+        txDepth -= 1;
+      }
+    });
 
     service = await buildService();
     logging = spyOnAllLogging();
@@ -812,13 +997,7 @@ describe('ShowtimeService', () => {
     });
 
     it('should map a failing movie lookup to a generic 500 without logging parameters', async () => {
-      const fail = async () => {
-        throw queryFailed('XX000', 'boom');
-      };
-      mockMovieRepository.findOne.mockImplementation(fail);
-      mockMovieRepository.findOneBy.mockImplementation(fail);
-      mockMovieRepository.existsBy.mockImplementation(fail);
-      mockMovieRepository.exists.mockImplementation(fail);
+      failLookups(mockMovieRepository, queryFailed('XX000', 'boom'));
 
       await expect(service.create(makeCreateDto())).rejects.toBeInstanceOf(
         InternalServerErrorException,
@@ -855,10 +1034,6 @@ describe('ShowtimeService', () => {
         auditorium: Object.assign(new Auditorium(), auditorium),
       });
 
-    const whereFragments = () =>
-      qbCalls
-        .filter(({ method }) => method === 'where' || method === 'andWhere')
-        .map(({ args }) => String(args[0]).replace(/\s+/g, ' '));
     const alien = makeMovie({ id: 5, title: 'Alien' });
     const heat3 = makeMovie({ id: 3, title: 'Heat' });
     const heat7 = makeMovie({ id: 7, title: 'Heat' });
@@ -1081,7 +1256,7 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toMatchObject({
         message: 'Showtime with ID 99 not found',
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
     });
 
     it.each([
@@ -1096,22 +1271,21 @@ describe('ShowtimeService', () => {
         await expect(result).rejects.toMatchObject({
           message: STARTED_MESSAGE,
         });
-        expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+        expectNoShowtimeWrite();
       },
     );
 
     it('should write only the price, without endsAt or any lookup, when only the price changes', async () => {
       await service.update(10, { price: '15.00' });
 
-      expect(mockShowtimeRepository.update).toHaveBeenCalledWith(
-        10,
-        expect.anything(),
-      );
+      expect(idOf(txShowtimes.update.mock.calls[0]?.[0])).toBe(10);
       expect(updatePatch()).toEqual({ price: '15.00' });
       for (const fn of [
         ...Object.values(mockMovieRepository),
         ...Object.values(mockAuditoriumRepository),
-      ]) {
+        ...Object.values(txMovies),
+        ...Object.values(txAuditoriums),
+      ].filter((f) => jest.isMockFunction(f))) {
         expect(fn).not.toHaveBeenCalled();
       }
     });
@@ -1150,14 +1324,14 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toMatchObject({
         message: PAST_START_MESSAGE,
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
     });
 
     it('should reject a new startsAt equal to now with 400', async () => {
       await expect(
         service.update(10, { startsAt: NOW }),
       ).rejects.toBeInstanceOf(BadRequestException);
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
     });
 
     it("should recompute endsAt from the new movie's duration and the current startsAt", async () => {
@@ -1184,7 +1358,7 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toMatchObject({
         message: 'Movie with ID 99 not found',
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
     });
 
     it('should move to another auditorium without recomputing endsAt', async () => {
@@ -1200,11 +1374,11 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toMatchObject({
         message: 'Auditorium with ID 99 not found',
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
     });
 
     it('should map an overlap (23P01) to 409', async () => {
-      mockShowtimeRepository.update.mockRejectedValue(
+      txShowtimes.update.mockRejectedValue(
         queryFailed('23P01', 'conflicting key value violates exclusion'),
       );
 
@@ -1227,7 +1401,7 @@ describe('ShowtimeService', () => {
         await expect(result).rejects.toMatchObject({
           message: 'Movie with ID 9 has an invalid duration',
         });
-        expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+        expectNoShowtimeWrite();
         logging.expectNoLogging();
       },
     );
@@ -1241,7 +1415,7 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toMatchObject({
         message: 'Movie with ID 1 has an invalid duration',
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
     });
 
     it("should still change only the price when the current movie's duration is invalid", async () => {
@@ -1254,7 +1428,7 @@ describe('ShowtimeService', () => {
     });
 
     it("should map a check violation (23514) to 409 'Showtime must end after it starts' without logging", async () => {
-      mockShowtimeRepository.update.mockRejectedValue(
+      txShowtimes.update.mockRejectedValue(
         queryFailed('23514', 'violates check constraint'),
       );
 
@@ -1275,7 +1449,7 @@ describe('ShowtimeService', () => {
         startsAt: '2027-01-10T20:00:00+02:00',
       });
 
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
       expect(result).toMatchObject({
         id: 10,
         movieId: 1,
@@ -1292,7 +1466,7 @@ describe('ShowtimeService', () => {
     ])(
       'should map a 23503 on %s to 404 %p',
       async (constraint, message, dto) => {
-        mockShowtimeRepository.update.mockRejectedValue(
+        txShowtimes.update.mockRejectedValue(
           queryFailed('23503', 'violates foreign key constraint', constraint),
         );
 
@@ -1303,21 +1477,21 @@ describe('ShowtimeService', () => {
       },
     );
 
-    it("should map a failing showtime lookup to 500 'Failed to read showtime' without a write", async () => {
-      failLookups(mockShowtimeRepository, queryFailed('XX000', 'boom'));
+    it("should map a failing showtime lookup to 500 'Failed to update showtime' without a write", async () => {
+      failLookups(txShowtimes, queryFailed('XX000', 'boom'));
 
       const result = service.update(10, { price: '15.00' });
 
       await expect(result).rejects.toBeInstanceOf(InternalServerErrorException);
       await expect(result).rejects.toMatchObject({
-        message: 'Failed to read showtime',
+        message: 'Failed to update showtime',
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
       expect(loggedOutput()).not.toContain(SECRET_PRICE);
     });
 
     it("should map a failing auditorium check to 500 'Failed to read showtime' without a write", async () => {
-      failLookups(mockAuditoriumRepository, queryFailed('XX000', 'boom'));
+      failLookups(txAuditoriums, queryFailed('XX000', 'boom'));
 
       const result = service.update(10, { auditoriumId: 4 });
 
@@ -1325,7 +1499,7 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toMatchObject({
         message: 'Failed to read showtime',
       });
-      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+      expectNoShowtimeWrite();
       expect(loggedOutput()).not.toContain(SECRET_PRICE);
     });
 
@@ -1379,9 +1553,7 @@ describe('ShowtimeService', () => {
     });
 
     it("should map other write failures to a generic 500 'Failed to update showtime'", async () => {
-      mockShowtimeRepository.update.mockRejectedValue(
-        queryFailed('XX000', 'boom'),
-      );
+      txShowtimes.update.mockRejectedValue(queryFailed('XX000', 'boom'));
 
       const result = service.update(10, { price: SECRET_PRICE });
 
@@ -1393,7 +1565,136 @@ describe('ShowtimeService', () => {
     });
   });
 
+  describe('update with reservations', () => {
+    const RESERVED_MESSAGE = 'Showtime has reservations';
+
+    const giveReservation = (
+      showtimeId: number,
+      status = ReservationStatus.CONFIRMED,
+    ) => {
+      reservationRows.push({ showtimeId, status });
+    };
+
+    const MOVES: [string, UpdateShowtimeDto][] = [
+      ['a new startsAt', { startsAt: '2027-02-01T09:30:00Z' }],
+      ['a new auditorium', { auditoriumId: 4 }],
+      ['a new movie', { movieId: 8 }],
+      [
+        'a new startsAt with a new price',
+        { startsAt: '2027-02-01T09:30:00Z', price: '15.00' },
+      ],
+    ];
+
+    it('should load the showtime FOR UPDATE (pessimistic_write) in a transaction', async () => {
+      await service.update(10, { startsAt: '2027-02-01T09:30:00Z' });
+
+      const lockedIds = txShowtimes.findOne.mock.calls
+        .map(([o]) => o as { lock?: { mode?: string } })
+        .filter((o) => o?.lock?.mode === 'pessimistic_write')
+        .map((o) => idOf(o));
+      expect(lockedIds).toEqual([10]);
+      expect(mockManager.transaction).toHaveBeenCalled();
+    });
+
+    it('should lock and update the showtime through the transaction manager, not the injected repository', async () => {
+      await service.update(10, { auditoriumId: 4 });
+
+      expect(txShowtimes.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ lock: { mode: 'pessimistic_write' } }),
+      );
+      expect(txShowtimes.update).toHaveBeenCalled();
+      expect(updatePatch()).toEqual({ auditoriumId: 4 });
+      expect(mockShowtimeRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should run the update transaction at READ COMMITTED', async () => {
+      await service.update(10, { auditoriumId: 4 });
+
+      expect(mockManager.transaction).toHaveBeenCalledWith(
+        'READ COMMITTED',
+        expect.any(Function),
+      );
+    });
+
+    it.each(MOVES)(
+      `should refuse %s with 409 '${RESERVED_MESSAGE}' without a write or logging`,
+      async (_label, dto) => {
+        giveReservation(10);
+
+        const result = service.update(10, dto);
+
+        await expect(result).rejects.toBeInstanceOf(ConflictException);
+        await expect(result).rejects.toMatchObject({
+          message: RESERVED_MESSAGE,
+        });
+        expectNoShowtimeWrite();
+        logging.expectNoLogging();
+      },
+    );
+
+    // Cancelled reservations are history for this movie, room and time too.
+    it.each(MOVES)(
+      `should refuse %s with 409 '${RESERVED_MESSAGE}' when every reservation is cancelled`,
+      async (_label, dto) => {
+        giveReservation(10, ReservationStatus.CANCELLED);
+
+        const result = service.update(10, dto);
+
+        await expect(result).rejects.toBeInstanceOf(ConflictException);
+        await expect(result).rejects.toMatchObject({
+          message: RESERVED_MESSAGE,
+        });
+        expectNoShowtimeWrite();
+      },
+    );
+
+    it('should still allow a price-only change', async () => {
+      giveReservation(10);
+
+      const result = await service.update(10, { price: '15.00' });
+
+      expect(updatePatch()).toEqual({ price: '15.00' });
+      expect(result).toMatchObject({ id: 10, price: '15.00' });
+    });
+
+    it('should allow a price change that resends the stored time, movie and auditorium', async () => {
+      giveReservation(10);
+
+      await service.update(10, {
+        movieId: 1,
+        auditoriumId: 3,
+        startsAt: '2027-01-10T20:00:00+02:00',
+        price: '15.00',
+      });
+
+      expect(updatePatch()).toEqual({ price: '15.00' });
+    });
+
+    it('should allow a move when only another showtime has reservations', async () => {
+      giveReservation(11);
+      giveReservation(13, ReservationStatus.CANCELLED);
+
+      await service.update(10, { auditoriumId: 4 });
+
+      expect(updatePatch()).toEqual({ auditoriumId: 4 });
+    });
+  });
+
   describe('remove', () => {
+    it("should map a showtime with reservations (23503) to 409 'Showtime has reservations and cannot be deleted' without logging", async () => {
+      mockShowtimeRepository.delete.mockRejectedValue(
+        queryFailed('23503', 'violates foreign key constraint'),
+      );
+
+      const result = service.remove(10);
+
+      await expect(result).rejects.toBeInstanceOf(ConflictException);
+      await expect(result).rejects.toMatchObject({
+        message: 'Showtime has reservations and cannot be deleted',
+      });
+      logging.expectNoLogging();
+    });
+
     it('should delete a future showtime and resolve undefined', async () => {
       await expect(service.remove(10)).resolves.toBeUndefined();
 
@@ -1449,6 +1750,142 @@ describe('ShowtimeService', () => {
       await expect(result).rejects.toBeInstanceOf(InternalServerErrorException);
       await expect(result).rejects.toMatchObject({
         message: 'Failed to remove showtime',
+      });
+      expect(loggedOutput()).not.toContain(SECRET_PRICE);
+    });
+  });
+
+  // The query's guarantees are pinned without assuming a builder chain.
+  describe('findSeats', () => {
+    const joinCall = () =>
+      qbCalls.find(({ method }) => method.startsWith('leftJoin'));
+    // The join's ON condition (the only string argument with an '=').
+    const joinCondition = () => {
+      const condition = joinCall()?.args.find(
+        (a) => typeof a === 'string' && a.includes('='),
+      );
+      return String(condition).replace(/\s+/g, ' ');
+    };
+
+    it("should throw 404 'Showtime with ID 99 not found' without building a query", async () => {
+      const result = service.findSeats(99);
+
+      await expect(result).rejects.toBeInstanceOf(NotFoundException);
+      await expect(result).rejects.toMatchObject({
+        message: 'Showtime with ID 99 not found',
+      });
+      expect(mockManager.createQueryBuilder).not.toHaveBeenCalled();
+      expect(mockShowtimeRepository.createQueryBuilder).not.toHaveBeenCalled();
+      expect(qbCalls).toEqual([]);
+    });
+
+    it('should return each seat as exactly { id, row, number, available }', async () => {
+      qbRows = [
+        { id: 1, row: 1, number: 1, available: true },
+        { id: 2, row: 1, number: 2, available: false },
+      ];
+
+      await expect(service.findSeats(10)).resolves.toEqual([
+        { id: 1, row: 1, number: 1, available: true },
+        { id: 2, row: 1, number: 2, available: false },
+      ]);
+    });
+
+    it('should return [] for an auditorium with no seats', async () => {
+      qbRows = [];
+
+      await expect(service.findSeats(10)).resolves.toEqual([]);
+    });
+
+    it('should LEFT JOIN the reservation seats', async () => {
+      await service.findSeats(10);
+
+      const target = joinCall()?.args[0];
+      const isReservationSeat =
+        target === ReservationSeat || /reservation_?seat/i.test(String(target));
+      expect(isReservationSeat).toBe(true);
+    });
+
+    it('should query the seats of the Seat entity as alias seat', async () => {
+      await service.findSeats(10);
+
+      expect(mockManager.createQueryBuilder).toHaveBeenCalledWith(Seat, 'seat');
+    });
+
+    it('should join each reservation seat to its own seat', async () => {
+      await service.findSeats(10);
+
+      expect(joinCondition()).toMatch(
+        /reservationSeat"?\."?seatId"? = "?seat"?\."?id\b|\bseat"?\."?id"? = "?reservationSeat"?\."?seatId\b/,
+      );
+    });
+
+    it('should join only the reservation seats of this showtime', async () => {
+      await service.findSeats(10);
+
+      expect(joinCondition()).toMatch(/showtimeId"? = :showtimeId\b/);
+    });
+
+    it('should join only active reservation seats, so cancelled ones are free', async () => {
+      await service.findSeats(10);
+
+      const condition = joinCondition();
+      expect(condition).toMatch(/\bactive\b/);
+      expect(condition).not.toMatch(/\bNOT\b/i);
+      expect(condition).not.toMatch(/active"?\s*(=\s*false|IS FALSE|<>|!=)/i);
+    });
+
+    it('should bind the requested showtime id as :showtimeId', async () => {
+      stored.set(13, makeShowtime({ id: 13, auditoriumId: 4 }));
+
+      await service.findSeats(13);
+
+      expect(namedParams().showtimeId).toBe(13);
+    });
+
+    it("should list only the seats of the showtime's auditorium", async () => {
+      stored.set(13, makeShowtime({ id: 13, auditoriumId: 4 }));
+
+      await service.findSeats(13);
+
+      const where = whereFragments().join('\n');
+      const param = /auditoriumId"? = :(\w+)/.exec(where)?.[1];
+      expect(param).toBeDefined();
+      expect(namedParams()[param as string]).toBe(4);
+    });
+
+    it('should select available as "no joined reservation seat" (IS NULL)', async () => {
+      await service.findSeats(10);
+
+      const selects = qbCalls
+        .filter(({ method }) => method === 'select' || method === 'addSelect')
+        .map(({ args }) => args);
+      expect(selects).toContainEqual([
+        expect.stringMatching(/^"?reservationSeat"?\."?id"? IS NULL$/i),
+        'available',
+      ]);
+    });
+
+    it('should order the seats by row, then number', async () => {
+      await service.findSeats(10);
+
+      const order = qbCalls
+        .filter(({ method }) => method === 'orderBy' || method === 'addOrderBy')
+        .map(({ args }) => [String(args[0]), args[1] ?? 'ASC']);
+      expect(order).toHaveLength(2);
+      expect(order[0][0]).toMatch(/row/i);
+      expect(order[1][0]).toMatch(/number/i);
+      expect(order.map(([, direction]) => direction)).toEqual(['ASC', 'ASC']);
+    });
+
+    it("should map a DB failure to 500 'Failed to read showtime' without logging parameters", async () => {
+      qbFailure = queryFailed('XX000', 'boom');
+
+      const result = service.findSeats(10);
+
+      await expect(result).rejects.toBeInstanceOf(InternalServerErrorException);
+      await expect(result).rejects.toMatchObject({
+        message: 'Failed to read showtime',
       });
       expect(loggedOutput()).not.toContain(SECRET_PRICE);
     });

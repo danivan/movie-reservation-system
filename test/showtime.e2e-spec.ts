@@ -758,7 +758,7 @@ describe('Showtime (e2e)', () => {
       ).expect(409);
 
       expect(res.body.message).toBe(
-        'Movie has showtimes that have started and cannot be deleted',
+        'Movie has showtimes with reservations or that have started and cannot be deleted',
       );
       expect(await movies().findOneBy({ id: movie.id })).not.toBeNull();
       // The transaction rolled back: the future showtime is still there.
@@ -780,7 +780,7 @@ describe('Showtime (e2e)', () => {
       ).expect(409);
 
       expect(res.body.message).toBe(
-        'Auditorium has showtimes and cannot be deleted',
+        'Auditorium has showtimes or reservations and cannot be deleted',
       );
       expect(await auditoriums().findOneBy({ id: hall.id })).not.toBeNull();
     });

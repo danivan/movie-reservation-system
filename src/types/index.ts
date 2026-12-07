@@ -10,6 +10,11 @@ export interface AuthUser {
   isAdmin: boolean;
 }
 
+export enum ReservationStatus {
+  CONFIRMED = 'confirmed',
+  CANCELLED = 'cancelled',
+}
+
 export enum Genre {
   ACTION = 'action',
   ANIMATION = 'animation',

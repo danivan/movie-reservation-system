@@ -358,8 +358,9 @@ describe('AuditoriumService', () => {
       expect(mockAuditoriumRepository.delete).not.toHaveBeenCalled();
     });
 
-    // Showtimes reference the auditorium with ON DELETE RESTRICT.
-    it("should map a FK violation (23503) to 409 'Auditorium has showtimes and cannot be deleted' without logging", async () => {
+    // Showtimes and reserved seats reference the auditorium (or its seats)
+    // with ON DELETE RESTRICT.
+    it("should map a FK violation (23503) to 409 'Auditorium has showtimes or reservations and cannot be deleted' without logging", async () => {
       mockAuditoriumRepository.delete.mockRejectedValue(
         queryFailed('23503', 'violates foreign key constraint'),
       );
@@ -368,7 +369,8 @@ describe('AuditoriumService', () => {
 
       await expect(result).rejects.toBeInstanceOf(ConflictException);
       await expect(result).rejects.toMatchObject({
-        message: 'Auditorium has showtimes and cannot be deleted',
+        message:
+          'Auditorium has showtimes or reservations and cannot be deleted',
       });
       logging.expectNoLogging();
     });

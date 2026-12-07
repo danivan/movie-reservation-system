@@ -46,6 +46,15 @@ export class ShowtimeController {
     return this.showtimeService.findOne(id);
   }
 
+  @Get(':id/seats')
+  @Public()
+  // Up to 5000 joined rows per call: same limit as GET /showtime.
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 100, ttl: 60_000 } })
+  findSeats(@IdParam() id: number) {
+    return this.showtimeService.findSeats(id);
+  }
+
   @Patch(':id')
   @Roles(Role.ADMIN)
   update(@IdParam() id: number, @Body() updateShowtimeDto: UpdateShowtimeDto) {

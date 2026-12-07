@@ -232,15 +232,22 @@ export class UserService {
 
   // Maps a DB failure to an HTTP error. Logs only the error's name, message
   // and stack: TypeORM's query/parameters hold the email and hash.
+  // A 23503 on remove means reservations reference the user (RESTRICT).
   private toHttpError(error: unknown, action: UserAction): HttpException {
     if (error instanceof HttpException) {
       return error;
     }
-    if (
-      error instanceof QueryFailedError &&
-      (error.driverError as { code?: string } | undefined)?.code === '23505'
-    ) {
+    const code =
+      error instanceof QueryFailedError
+        ? (error.driverError as { code?: string } | undefined)?.code
+        : undefined;
+    if (code === '23505') {
       return new ConflictException('Email already in use');
+    }
+    if (code === '23503' && action === 'remove') {
+      return new ConflictException(
+        'User has reservations and cannot be deleted',
+      );
     }
 
     const e: Pick<Error, 'name' | 'message' | 'stack'> =
