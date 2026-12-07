@@ -15,17 +15,15 @@ import { Auditorium } from 'src/auditorium/entities/auditorium.entity';
 import { Seat } from 'src/auditorium/entities/seat.entity';
 import { Reservation } from 'src/reservation/entities/reservation.entity';
 import { ReservationSeat } from 'src/reservation/entities/reservation-seat.entity';
+import { assertDate, parseTimeZone } from 'src/common/time-zone';
+import { assertId } from 'src/common/assert-id';
 import {
   CreateShowtimeDto,
-  MAX_PG_INTEGER,
   PRICE_PATTERN,
   STARTS_AT_PATTERN,
 } from './dto/create-showtime.dto';
 import { UpdateShowtimeDto } from './dto/update-showtime.dto';
-import {
-  DATE_PATTERN,
-  FindShowtimesQueryDto,
-} from './dto/find-showtimes-query.dto';
+import { FindShowtimesQueryDto } from './dto/find-showtimes-query.dto';
 import { Showtime } from './entities/showtime.entity';
 
 type ShowtimeAction = 'create' | 'read' | 'update' | 'remove';
@@ -56,9 +54,6 @@ export interface SeatAvailability {
   available: boolean;
 }
 
-const DEFAULT_TIMEZONE = 'UTC';
-// 'UTC' or Area/Location (e.g. America/New_York, Etc/GMT+5).
-const TIMEZONE_PATTERN = /^(UTC|[A-Za-z_]+(\/[A-Za-z0-9_+-]+)+)$/;
 const DEFAULT_CLEANUP_BUFFER_MIN = 15;
 const MAX_CLEANUP_BUFFER_MIN = 120;
 
@@ -73,19 +68,6 @@ const driverErrorOf = (error: unknown): DriverError | undefined =>
     : undefined;
 
 // Service-level copies of the DTO rules, for callers that skip the pipe.
-const assertId = (field: string, value: unknown): void => {
-  if (
-    typeof value !== 'number' ||
-    !Number.isInteger(value) ||
-    value < 1 ||
-    value > MAX_PG_INTEGER
-  ) {
-    throw new BadRequestException(
-      `${field} must be an integer from 1 to ${MAX_PG_INTEGER}`,
-    );
-  }
-};
-
 const parseStartsAt = (value: unknown): Date => {
   if (typeof value !== 'string' || !STARTS_AT_PATTERN.test(value)) {
     throw new BadRequestException(
@@ -115,18 +97,6 @@ const assertPrice = (value: unknown): void => {
   }
 };
 
-// YYYY-MM-DD and a real calendar date (no 2030-02-30).
-const assertDate = (value: unknown): void => {
-  const valid =
-    typeof value === 'string' &&
-    DATE_PATTERN.test(value) &&
-    !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) &&
-    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
-  if (!valid) {
-    throw new BadRequestException('date must be a valid YYYY-MM-DD date');
-  }
-};
-
 @Injectable()
 export class ShowtimeService {
   private readonly logger = new Logger(ShowtimeService.name);
@@ -143,35 +113,10 @@ export class ShowtimeService {
     configService: ConfigService,
   ) {
     // Validated once, so a bad value fails at startup, not per request.
-    this.timeZone = ShowtimeService.parseTimeZone(
-      configService.get<string>('APP_TIMEZONE'),
-    );
+    this.timeZone = parseTimeZone(configService.get<string>('APP_TIMEZONE'));
     this.cleanupBufferMin = ShowtimeService.parseCleanupBuffer(
       configService.get<string>('CLEANUP_BUFFER_MIN'),
     );
-  }
-
-  // 'UTC' or an IANA Area/Location name. It goes to Postgres as a bound
-  // parameter, so a name must also mean the same there: offset strings such
-  // as "+02:00" or "GMT+5" are rejected, because Postgres reads them with the
-  // POSIX (inverted) sign, and so are abbreviations such as "CET" or "EST",
-  // which Postgres may resolve as fixed offsets but ICU as DST zones.
-  private static parseTimeZone(raw: string | undefined): string {
-    if (raw === undefined || raw === '') {
-      return DEFAULT_TIMEZONE;
-    }
-    let valid = TIMEZONE_PATTERN.test(raw);
-    if (valid) {
-      try {
-        new Intl.DateTimeFormat(undefined, { timeZone: raw });
-      } catch {
-        valid = false;
-      }
-    }
-    if (!valid) {
-      throw new Error('APP_TIMEZONE must be a valid IANA time zone name');
-    }
-    return raw;
   }
 
   private static parseCleanupBuffer(raw: string | undefined): number {

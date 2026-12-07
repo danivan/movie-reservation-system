@@ -21,7 +21,7 @@ import { Movie } from 'src/movie/entities/movie.entity';
 import { Auditorium } from 'src/auditorium/entities/auditorium.entity';
 import { Seat } from 'src/auditorium/entities/seat.entity';
 import { Showtime } from 'src/showtime/entities/showtime.entity';
-import { MAX_PG_INTEGER } from 'src/showtime/dto/create-showtime.dto';
+import { assertId } from 'src/common/assert-id';
 import {
   CreateReservationDto,
   MAX_SEATS_PER_RESERVATION,
@@ -85,20 +85,7 @@ const driverErrorOf = (error: unknown): DriverError | undefined =>
     ? (error.driverError as DriverError | undefined)
     : undefined;
 
-// Service-level copies of the DTO rules, for callers that skip the pipe.
-const assertId = (field: string, value: unknown): void => {
-  if (
-    typeof value !== 'number' ||
-    !Number.isInteger(value) ||
-    value < 1 ||
-    value > MAX_PG_INTEGER
-  ) {
-    throw new BadRequestException(
-      `${field} must be an integer from 1 to ${MAX_PG_INTEGER}`,
-    );
-  }
-};
-
+// Service-level copy of the DTO rule, for callers that skip the pipe.
 const assertSeatIds = (value: unknown): void => {
   if (
     !Array.isArray(value) ||
@@ -326,6 +313,37 @@ export class ReservationService {
     }
 
     return this.findView({ id }, id);
+  }
+
+  // Views for the given ids, in the order of `ids`; ids with no row are
+  // skipped. No ownership filter: for callers that already authorized the
+  // request (the admin listing).
+  async findViews(ids: number[]): Promise<ReservationView[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+
+    let reservations: Reservation[];
+    try {
+      reservations = await this.reservationRepository.find({
+        where: { id: In(ids) },
+        relations: VIEW_RELATIONS,
+      });
+    } catch (error) {
+      throw this.toHttpError(error, 'read');
+    }
+
+    const byId = new Map(
+      reservations.map((reservation) => [reservation.id, reservation]),
+    );
+    const views: ReservationView[] = [];
+    for (const id of ids) {
+      const reservation = byId.get(id);
+      if (reservation) {
+        views.push(this.toView(reservation));
+      }
+    }
+    return views;
   }
 
   // Admins see any reservation; everyone else only their own.

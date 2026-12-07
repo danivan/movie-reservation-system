@@ -15,5 +15,6 @@ import { Seat } from 'src/auditorium/entities/seat.entity';
   ],
   controllers: [ReservationController],
   providers: [ReservationService],
+  exports: [ReservationService],
 })
 export class ReservationModule {}

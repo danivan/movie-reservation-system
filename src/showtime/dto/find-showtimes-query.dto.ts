@@ -8,6 +8,7 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
+import { toIntIfDigits } from 'src/common/query-transform';
 import { MAX_PG_INTEGER } from './create-showtime.dto';
 
 // YYYY-MM-DD; year 0000 doesn't exist in Postgres.
@@ -24,11 +25,7 @@ export class FindShowtimesQueryDto {
   // Query values arrive as strings. Only plain decimal digits become a
   // number; anything else stays as-is and fails @IsInt.
   @ValidateIf((_, v) => v !== undefined)
-  @Transform(({ value }) =>
-    typeof value === 'string' && /^\d{1,10}$/.test(value)
-      ? Number(value)
-      : value,
-  )
+  @Transform(toIntIfDigits)
   @IsInt()
   @Min(1)
   @Max(MAX_PG_INTEGER)
