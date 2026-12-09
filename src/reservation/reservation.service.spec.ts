@@ -1254,4 +1254,107 @@ describe('ReservationService', () => {
       logging.expectNoLogging();
     });
   });
+
+  describe('findViews', () => {
+    // The relations every reservation view needs (VIEW_RELATIONS).
+    const VIEW_PATHS = [
+      'showtime',
+      'showtime.movie',
+      'showtime.auditorium',
+      'seats',
+      'seats.seat',
+    ];
+    const findOptions = () =>
+      mockReservationRepository.find.mock.calls[0]?.[0] as Row | undefined;
+
+    it('should return [] for no ids without querying', async () => {
+      await expect(service.findViews([])).resolves.toEqual([]);
+      expectNoDbWork();
+    });
+
+    it('should load the ids with In(ids) and the view relations, never the user', async () => {
+      await service.findViews([33, 30]);
+
+      const options = findOptions();
+      expect(options).toBeDefined();
+      const ids = options?.where?.id as FindOperator<number[]>;
+      expect(ids).toBeInstanceOf(FindOperator);
+      expect(ids.type).toBe('in');
+      expect(ids.value).toEqual([33, 30]);
+      expect(relationPaths(options?.relations).sort()).toEqual(
+        [...VIEW_PATHS].sort(),
+      );
+    });
+
+    it('should return the views in the order of ids when the rows come back in another order', async () => {
+      // The repository returns rows in table order: 30, 31, 33.
+      const result = await service.findViews([33, 30, 31]);
+
+      expect(result.map((r) => r.id)).toEqual([33, 30, 31]);
+    });
+
+    it('should keep the order of ids when the repository shuffles the rows', async () => {
+      const shuffled = [31, 33, 30].map((id) =>
+        hydrate(Reservation, rowById(Reservation, id) as Row, VIEW_PATHS),
+      );
+      mockReservationRepository.find.mockResolvedValue(shuffled);
+
+      const result = await service.findViews([30, 31, 33]);
+
+      expect(result.map((r) => r.id)).toEqual([30, 31, 33]);
+    });
+
+    it('should skip ids with no reservation', async () => {
+      const result = await service.findViews([99, 30, 98]);
+
+      expect(result.map((r) => r.id)).toEqual([30]);
+    });
+
+    it('should return [] when none of the ids exist', async () => {
+      await expect(service.findViews([98, 99])).resolves.toEqual([]);
+    });
+
+    it('should return each reservation in the view shape, auditorium trimmed and without the user', async () => {
+      const [result] = await service.findViews([30]);
+
+      expect(result).toMatchObject({
+        id: 30,
+        userId: 7,
+        status: ReservationStatus.CONFIRMED,
+        totalPrice: '12.50',
+        showtime: { id: 10, price: '12.50', movie: { id: 1 } },
+      });
+      expect(result.showtime.auditorium).toEqual({ id: 3, name: 'Hall 1' });
+      expect(result.seats).toEqual([
+        { id: 6, row: 2, number: 1, price: '12.50' },
+        { id: 9, row: 2, number: 4, price: '12.50' },
+      ]);
+      expect(result).not.toHaveProperty('user');
+    });
+
+    it('should include reservations of any user and any status', async () => {
+      const result = await service.findViews([31, 33]);
+
+      expect(result.map((r) => [r.id, r.userId, r.status])).toEqual([
+        [31, 7, ReservationStatus.CANCELLED],
+        [33, 8, ReservationStatus.CONFIRMED],
+      ]);
+    });
+
+    it("should map a DB failure to 500 'Failed to read reservation' without logging parameters", async () => {
+      mockReservationRepository.find.mockRejectedValue(
+        queryFailed('XX000', 'boom'),
+      );
+
+      const result = service.findViews([30]);
+
+      await expect(result).rejects.toBeInstanceOf(InternalServerErrorException);
+      await expect(result).rejects.toMatchObject({
+        message: 'Failed to read reservation',
+      });
+      const logged = loggedOutput();
+      expect(logged).toContain('boom');
+      expect(logged).not.toContain(SECRET);
+    });
+  });
 });

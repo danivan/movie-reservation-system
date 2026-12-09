@@ -9,6 +9,7 @@ import { MovieModule } from './movie/movie.module';
 import { AuditoriumModule } from './auditorium/auditorium.module';
 import { ShowtimeModule } from './showtime/showtime.module';
 import { ReservationModule } from './reservation/reservation.module';
+import { AdminModule } from './admin/admin.module';
 import { AuthModule } from './auth/auth.module';
 import { APP_GUARD, APP_PIPE } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -32,6 +33,7 @@ import { validationPipeOptions } from './validation-pipe.options';
     AuditoriumModule,
     ShowtimeModule,
     ReservationModule,
+    AdminModule,
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,
