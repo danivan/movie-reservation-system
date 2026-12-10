@@ -47,28 +47,8 @@ npm ci
 ### 2. Configure the environment
 
 Create a `.env` file in the project root. It is git-ignored, so never commit
-it. Replace the placeholder values below with your own:
+it. Replace the placeholder values in `.env.example`.
 
-```dotenv
-DB_HOST=localhost
-DB_PORT=5432
-DB_USERNAME=postgres
-DB_PASSWORD=change-me
-DB_NAME=movie_reservation
-
-JWT_SECRET=change-me-to-a-long-random-string
-JWT_EXPIRATION=1h
-
-# Optional (defaults shown)
-JWT_SALT_OR_ROUNDS=10
-APP_TIMEZONE=UTC
-CLEANUP_BUFFER_MIN=15
-PORT=3000
-
-# Only used by `npm run seed`
-ADMIN_EMAIL=admin@example.com
-ADMIN_PASSWORD=change-me-too
-```
 
 | Variable                                                      | Required  | Default | Description                                                                                                  |
 | ------------------------------------------------------------- | --------- | ------- | ------------------------------------------------------------------------------------------------------------ |
@@ -112,18 +92,55 @@ curl -X POST localhost:3000/auth/register -H 'Content-Type: application/json' \
   -d '{"firstname":"Ada","lastname":"Lovelace","email":"ada@example.com","password":"s3cret-pass"}'
 
 curl -X POST localhost:3000/auth/login -H 'Content-Type: application/json' \
-  -d '{"email":"ada@example.com","password":"s3cret-pass"}'
+  -d '{"username":"ada@example.com","password":"s3cret-pass"}'
 # → { "access_token": "<JWT>" }
+```
 
+On a fresh database there is nothing to browse or book yet, so log in as the
+seeded admin and create a movie, an auditorium and a showtime first:
+
+```bash
+# Log in as the admin created by `npm run seed`
+curl -X POST localhost:3000/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"<ADMIN_EMAIL>","password":"<ADMIN_PASSWORD>"}'
+# → { "access_token": "<ADMIN_JWT>" }
+
+# Create a movie (genre: action, animation, comedy, documentary, drama,
+# horror, romance, sci-fi or thriller)
+curl -X POST localhost:3000/movie -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ADMIN_JWT>' \
+  -d '{"title":"The Analytical Engine","description":"A period drama.","durationMinutes":120,"genre":"drama","releaseDate":"2026-06-01"}'
+# → { "id": 1, ... }
+
+# Create an auditorium; its seats (10 rows x 12 seats) are created with it
+curl -X POST localhost:3000/auditorium -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ADMIN_JWT>' \
+  -d '{"name":"Hall 1","rows":10,"seatsPerRow":12}'
+# → { "id": 1, ... }
+
+# Schedule a showtime. startsAt must be in the future and carry an offset;
+# price is a decimal string
+curl -X POST localhost:3000/showtime -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ADMIN_JWT>' \
+  -d '{"movieId":1,"auditoriumId":1,"startsAt":"2027-01-15T19:00:00Z","price":"12.50"}'
+# → { "id": 1, ... }
+```
+
+Then, as Ada, browse and book:
+
+```bash
 # Browse a day's showtimes, then a showtime's seat map
 curl 'localhost:3000/showtime?date=2027-01-15'
 curl localhost:3000/showtime/1/seats
+# → [{ "id": 54, "row": 5, "number": 6, "available": true }, ...]
 
-# Book two seats
+# Book two seats, using seat ids from the seat map
 curl -X POST localhost:3000/reservation -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <JWT>' \
-  -d '{"showtimeId":1,"seatIds":[12,13]}'
+  -d '{"showtimeId":1,"seatIds":[54,55]}'
 ```
+
+The ids above assume a fresh database; use the ids each response returns.
 
 ## API reference
 
@@ -135,7 +152,7 @@ _Admin_ means an admin's token. Rate limits are per client IP.
 | Method | Path             | Access | Notes                                                       |
 | ------ | ---------------- | ------ | ----------------------------------------------------------- |
 | POST   | `/auth/register` | Public | `{ firstname, lastname, email, password (8–72 chars) }`     |
-| POST   | `/auth/login`    | Public | `{ email, password }` → `{ access_token }`. 10 requests/min |
+| POST   | `/auth/login`    | Public | `{ username, password }` → `{ access_token }`. 10 requests/min |
 
 ### Users
 
